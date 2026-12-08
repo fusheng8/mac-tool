@@ -48,6 +48,7 @@ struct ArchiveEntry: Hashable, Sendable {
     let isDirectory: Bool
     let isSymbolicLink: Bool
     let linkTarget: String?
+    var isHardLink = false
     let modifiedAt: Date?
     let isEncrypted: Bool
 
@@ -314,8 +315,13 @@ final class ArchiveEngine {
         try validateDiskSpace(for: selectedEntries, at: request.destinationURL)
         try fileManager.createDirectory(at: request.destinationURL, withIntermediateDirectories: true)
 
+        let deferred = listed.filter { $0.linkTarget?.split(separator: "/").contains("..") == true }
         try withPreparedArchive(request.archiveURL, format: format) { preparedURL in
             var arguments = ["x", "-y", "-aoa", "-bsp1", "-sccUTF-8", "-o\(request.destinationURL.path)"]
+            if !deferred.isEmpty {
+                arguments.append("-spd")
+                arguments += deferred.map { "-x!" + $0.rawPath }
+            }
             appendReadPassword(request.password, to: &arguments)
             arguments.append(preparedURL.path)
             if let paths = request.paths, !paths.isEmpty, format != .bzip2, format != .xz {
@@ -325,6 +331,27 @@ final class ArchiveEngine {
             try validate(runSevenZip(arguments, cancellation: cancellation, progress: progress), passwordWasProvided: request.password?.isEmpty == false)
         }
         try normalizeMaterializedNames(at: request.destinationURL)
+        let root = request.destinationURL.resolvingSymlinksInPath().standardizedFileURL
+        for entry in deferred {
+            if let paths = request.paths, !paths.isEmpty,
+               !paths.contains(where: { entry.rawPath == $0 || entry.rawPath.hasPrefix($0 + "/") }) { continue }
+            guard let target = entry.linkTarget else { continue }
+            let link = root.appendingPathComponent(entry.path)
+            let parent = link.deletingLastPathComponent().standardizedFileURL
+            let file = parent.appendingPathComponent(target).standardizedFileURL
+            // Never traverse another symlink while restoring a parent-relative alias.
+            for url in [parent, file] {
+                guard (url.path == root.path || url.path.hasPrefix(root.path + "/")),
+                      url.resolvingSymlinksInPath().standardizedFileURL.path == url.path else {
+                    throw ArchiveEngineError.unsafeEntry(entry.path)
+                }
+            }
+            guard (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
+                throw ArchiveEngineError.unsafeEntry(entry.path)
+            }
+            try fileManager.createDirectory(at: parent, withIntermediateDirectories: true)
+            try fileManager.createSymbolicLink(atPath: link.path, withDestinationPath: target)
+        }
         try validateMaterializedTree(at: request.destinationURL)
     }
 
@@ -487,7 +514,8 @@ final class ArchiveEngine {
             guard let rawPath = fields["Path"], !rawPath.isEmpty else { return nil }
             let path = decodeEscapedArchivePath(rawPath)
             let attributes = fields["Attributes"] ?? ""
-            let linkTarget = fields["Symbolic Link"] ?? fields["Hard Link"]
+            let hardLink = fields["Hard Link"].flatMap { $0.isEmpty ? nil : $0 }
+            let linkTarget = fields["Symbolic Link"].flatMap { $0.isEmpty ? nil : $0 } ?? hardLink
             let modified = fields["Modified"].flatMap { value -> Date? in
                 let base = String(value.prefix(19))
                 return formatter.date(from: base)
@@ -501,6 +529,7 @@ final class ArchiveEngine {
                 isDirectory: fields["Folder"] == "+" || attributes.hasPrefix("D") || path.hasSuffix("/"),
                 isSymbolicLink: linkTarget != nil || attributes.first == "l",
                 linkTarget: linkTarget,
+                isHardLink: hardLink != nil,
                 modifiedAt: modified,
                 isEncrypted: fields["Encrypted"] == "+"
             )
@@ -539,9 +568,20 @@ final class ArchiveEngine {
                 throw ArchiveEngineError.unsafeEntry(entry.path)
             }
             if let target = entry.linkTarget {
-                let targetParts = target.replacingOccurrences(of: "\\", with: "/").split(separator: "/")
-                if target.hasPrefix("/") || targetParts.contains("..") {
+                let normalizedTarget = target.replacingOccurrences(of: "\\", with: "/")
+                let components = normalizedTarget.split(separator: "/")
+                if normalizedTarget.hasPrefix("/") || normalizedTarget.dropFirst().first == ":" {
                     throw ArchiveEngineError.unsafeEntry(entry.path)
+                }
+                if components.contains("..") {
+                    // Restore only simple relative file aliases after extraction has finished.
+                    let ups = components.prefix { $0 == ".." }.count
+                    let tail = components.dropFirst(ups)
+                    let parentDepth = parts.filter { !$0.isEmpty && $0 != "." }.count - 1
+                    guard !entry.isHardLink, target == normalizedTarget, ups <= parentDepth,
+                          !tail.isEmpty, !tail.contains(".."), !tail.contains(".") else {
+                        throw ArchiveEngineError.unsafeEntry(entry.path)
+                    }
                 }
             }
         }
