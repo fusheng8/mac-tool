@@ -3,6 +3,23 @@ import MacToolCore
 @testable import MacToolApp
 
 final class FeatureRegressionTests: XCTestCase {
+    @MainActor func testRepeatingTimerStopsWhenItsOwnerGoesAway() {
+        var owner: NSObject? = NSObject()
+        weak var retainedOwner: NSObject?
+        retainedOwner = owner
+        var firings = 0
+        let timer = MainRunLoopTimer.make(owner: owner!, timeInterval: 1, repeats: true) { _ in
+            firings += 1
+        }
+        timer.fire()
+        XCTAssertEqual(firings, 1)
+        owner = nil
+        XCTAssertNil(retainedOwner)
+        timer.fire()
+        XCTAssertFalse(timer.isValid)
+        XCTAssertEqual(firings, 1)
+    }
+
     private func folder() throws -> URL {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)

@@ -150,7 +150,7 @@ extension SettingsWindowController {
         let interval = samplingInterval
         guard systemOverviewTimer?.timeInterval != interval else { return }
         systemOverviewTimer?.invalidate()
-        let timer = MainRunLoopTimer.make(timeInterval: interval, repeats: true) { [weak self] timer in
+        let timer = MainRunLoopTimer.make(owner: self, timeInterval: interval, repeats: true) { [weak self] timer in
             guard let self else { timer.invalidate(); return }
             if timer.timeInterval != self.samplingInterval {
                 self.updateSystemOverviewTimer()

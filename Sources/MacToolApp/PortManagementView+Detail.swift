@@ -57,10 +57,6 @@ final class PortDetailWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
-    isolated deinit {
-        refreshTimer?.invalidate()
-    }
-
     private func buildUI() {
         guard let contentView = window?.contentView else { return }
         contentView.wantsLayer = true
@@ -300,7 +296,7 @@ final class PortDetailWindowController: NSWindowController, NSWindowDelegate {
         guard refreshTimer == nil, window?.sheetParent != nil, isProcessAlive,
               window?.occlusionState.contains(.visible) == true else { return }
         updateResourceSnapshot()
-        let timer = MainRunLoopTimer.make(timeInterval: 2, repeats: true) { [weak self] _ in
+        let timer = MainRunLoopTimer.make(owner: self, timeInterval: 2, repeats: true) { [weak self] _ in
             self?.updateResourceSnapshot()
         }
         timer.tolerance = 0.3

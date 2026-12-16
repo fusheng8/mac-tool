@@ -24,6 +24,7 @@ let package = Package(
     ],
     targets: [
         .target(name: "CVaporBcrypt"),
+        .target(name: "CQRCode"),
         .target(
             name: "DDCBackend",
             publicHeadersPath: "include",
@@ -52,6 +53,7 @@ let package = Package(
             dependencies: [
                 "DDCBackend",
                 "CVaporBcrypt",
+                "CQRCode",
                 .product(name: "CryptoSwift", package: "CryptoSwift"),
                 .product(name: "Yams", package: "Yams"),
                 .product(name: "TOMLKit", package: "TOMLKit"),

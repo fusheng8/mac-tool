@@ -162,6 +162,6 @@
 
 工具标识、名称、分类和关键词保存在 [catalog.txt](../Sources/MacToolApp/DeveloperTools/catalog.txt)。发布后保持标识稳定，以便收藏和 Spotlight 跳转继续有效。界面配置在 [NativeTool.swift](../Sources/MacToolApp/NativeTool.swift)，原生面板由 [DeveloperToolDocument.swift](../Sources/MacToolApp/DeveloperToolDocument.swift) 装配。设备访问和窗口生命周期由独立的相机视图管理。
 
-SwiftPM 锁定 CryptoSwift、PhoneNumberKit、Yams、TOMLKit 和 swift-cmark。bcrypt 使用 Vapor 的 C 实现。许可文件随包写入 ThirdPartyLicenses。MIME、Emoji、FIGlet、OUI 和 BIP39 等静态数据见 [资源说明](../Sources/MacToolApp/DeveloperTools/Notices.txt)。
+SwiftPM 锁定 CryptoSwift、PhoneNumberKit、Yams、TOMLKit 和 swift-cmark。bcrypt 使用 Vapor 的 C 实现。二维码编码使用 [Nayuki QR Code generator 1.8.0](https://github.com/nayuki/QR-Code-generator/tree/v1.8.0/c) 的 MIT 许可 C 库，本地直接生成码点矩阵。许可文件随包写入 ThirdPartyLicenses。MIME、Emoji、FIGlet、OUI 和 BIP39 等静态数据见 [资源说明](../Sources/MacToolApp/DeveloperTools/Notices.txt)。
 
 自动回归可运行 `swift test --filter DeveloperToolTests`。系统验收时另需在已运行的签名应用中确认 Spotlight 冷启动和已启动跳转、拒绝权限后的提示、拍照和录像保存。单元测试不会启动录制。

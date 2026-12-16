@@ -102,12 +102,6 @@ final class ClipboardHistoryWindowController: NSWindowController, @preconcurrenc
         buildUI()
     }
 
-    isolated deinit {
-        NotificationCenter.default.removeObserver(self)
-        NSWorkspace.shared.notificationCenter.removeObserver(self)
-        searchTask?.cancel()
-    }
-
     required init?(coder: NSCoder) {
         fatalError("未实现 init(coder:)")
     }

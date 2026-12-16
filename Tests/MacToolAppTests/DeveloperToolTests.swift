@@ -261,6 +261,7 @@ final class DeveloperToolTests: XCTestCase {
         let host = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 810, height: 520), styleMask: [.titled], backing: .buffered,
             defer: false)
+        host.isReleasedWhenClosed = false
         for tool in DeveloperTool.all {
             let page = DeveloperToolDocument(tool: tool)
             host.contentView = page.view

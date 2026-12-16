@@ -274,13 +274,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         fatalError("未实现 init(coder:)")
     }
 
-    isolated deinit {
-        stopSystemOverviewTimer()
-        pendingDisplayStateRefreshWorkItem?.cancel()
-        NotificationCenter.default.removeObserver(self)
-        NSWorkspace.shared.notificationCenter.removeObserver(self)
-    }
-
     func selectPage(_ page: ControlCenterRoute) {
         highlightedRoute = nil
         updateSidebarSelection()

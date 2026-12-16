@@ -1,4 +1,4 @@
-import CoreImage
+import CQRCode
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
@@ -82,24 +82,25 @@ extension NativeTool {
         }
         let size = try number("像素宽度", 64...4096)
         let margin = try number("留白", 0...64)
-        guard !input.isEmpty, content.utf8.count < 3000,
-            let qr = CIFilter(
-                name: "CIQRCodeGenerator",
-                parameters: ["inputMessage": Data(content.utf8), "inputCorrectionLevel": self["容错"]])?.outputImage
-        else { throw ToolIssue("二维码内容为空或过长") }
-        let side = Int(qr.extent.width)
+        let levels = ["L": qrcodegen_Ecc_LOW, "M": qrcodegen_Ecc_MEDIUM,
+                      "Q": qrcodegen_Ecc_QUARTILE, "H": qrcodegen_Ecc_HIGH]
+        guard let level = levels[self["容错"]], !input.isEmpty, content.utf8.count <= 2953 else {
+            throw ToolIssue("二维码内容为空或过长")
+        }
+        // Encode the module grid directly on the CPU, independent of Metal and display hardware.
+        let maxVersion = 40
+        let sideLimit = 4 * maxVersion + 17
+        let capacity = 1 + (sideLimit * sideLimit + 7) / 8
+        var dataBuffer = [UInt8](repeating: 0, count: capacity)
+        var matrix = dataBuffer
+        let length = content.utf8.count
+        dataBuffer.replaceSubrange(0..<length, with: content.utf8)
+        guard qrcodegen_encodeBinary(&dataBuffer, length, &matrix, level, 1, Int32(maxVersion), qrcodegen_Mask_AUTO, false) else {
+            throw ToolIssue("内容超过当前容错等级的容量，请缩短内容或调整容错等级")
+        }
+        let side = Int(qrcodegen_getSize(matrix))
         let full = side + 2 * margin
         guard side > 0, full <= size else { throw ToolIssue("请增大图片宽度") }
-        var mask = [UInt8](repeating: 0, count: side * side)
-        // The source is a small module grid. Software rendering also works on
-        // headless Macs without a Metal-backed image context.
-        let context = CIContext(options: [.useSoftwareRenderer: true])
-        context.render(
-            qr, toBitmap: &mask, rowBytes: side, bounds: qr.extent, format: .L8,
-            colorSpace: CGColorSpaceCreateDeviceGray())
-        guard mask.contains(where: { $0 < 128 }), mask.contains(where: { $0 >= 128 }) else {
-            throw ToolIssue("二维码渲染失败")
-        }
         let scale = size / full
         let origin = (size - side * scale) / 2
         guard
@@ -112,9 +113,9 @@ extension NativeTool {
         canvas.setFillColor(red: fg.r, green: fg.g, blue: fg.b, alpha: 1)
         var path = ""
         for y in 0..<side {
-            for x in 0..<side where mask[y * side + x] < 128 {
+            for x in 0..<side where qrcodegen_getModule(matrix, Int32(x), Int32(y)) {
                 canvas.fill(
-                    CGRect(x: origin + x * scale, y: origin + (side - 1 - y) * scale, width: scale, height: scale))
+                    CGRect(x: origin + x * scale, y: size - origin - (y + 1) * scale, width: scale, height: scale))
                 if action == 1 { path += "M\(x+margin) \(y+margin)h1v1h-1Z" }
             }
         }

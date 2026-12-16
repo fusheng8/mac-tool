@@ -42,10 +42,6 @@ final class MacNumberControl: NSControl {
         setup()
     }
 
-    isolated deinit {
-        caretTimer?.invalidate()
-    }
-
     override func becomeFirstResponder() -> Bool {
         if !isFocused { MacMotion.replaceContent(self, duration: 0.12) }
         isFocused = true
@@ -159,7 +155,7 @@ final class MacNumberControl: NSControl {
     private func startCaretBlink() {
         caretTimer?.invalidate()
         showsCaret = true
-        let timer = MainRunLoopTimer.make(timeInterval: 0.52, repeats: true) { [weak self] _ in
+        let timer = MainRunLoopTimer.make(owner: self, timeInterval: 0.52, repeats: true) { [weak self] _ in
             guard let self, self.isFocused else { return }
             self.showsCaret.toggle()
             self.needsDisplay = true

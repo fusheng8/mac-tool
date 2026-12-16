@@ -105,7 +105,7 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
         let n = seconds[interval.selectedIndex]
         guard window != nil, n > 0 else { return }
         UserDefaults.standard.set(n, forKey: "port.interval")
-        let timer = MainRunLoopTimer.make(timeInterval: Double(n), repeats: true) { [weak self] _ in
+        let timer = MainRunLoopTimer.make(owner: self, timeInterval: Double(n), repeats: true) { [weak self] _ in
             guard let self, self.window?.occlusionState.contains(.visible) == true,
                   !self.isHiddenOrHasHiddenAncestor, self.window?.attachedSheet == nil else { return }
             self.refresh(quiet: true)
@@ -206,11 +206,6 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
 
     required init?(coder: NSCoder) {
         fatalError("未实现 init(coder:)")
-    }
-
-    isolated deinit {
-        automatic?.invalidate()
-        NotificationCenter.default.removeObserver(self)
     }
 
     func find(port: Int) {
@@ -1099,8 +1094,6 @@ private final class PortInlineSummary: NSView {
         ])
     }
     required init?(coder: NSCoder) { nil }
-    isolated deinit { timer?.invalidate() }
-
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         NotificationCenter.default.removeObserver(self)
@@ -1119,7 +1112,7 @@ private final class PortInlineSummary: NSView {
         timer = nil
         baseline = nil
         guard window?.occlusionState.contains(.visible) == true, !isHiddenOrHasHiddenAncestor else { return }
-        let timer = MainRunLoopTimer.make(timeInterval: 2, repeats: true) { [weak self] _ in self?.sample() }
+        let timer = MainRunLoopTimer.make(owner: self, timeInterval: 2, repeats: true) { [weak self] _ in self?.sample() }
         timer.tolerance = 0.3
         self.timer = timer
         RunLoop.main.add(timer, forMode: .common)
