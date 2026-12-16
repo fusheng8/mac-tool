@@ -478,7 +478,10 @@ final class PortManager {
         let errorOutput = String(decoding: result.stderr, as: UTF8.self)
 
         if result.exitCode != 0 && output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            throw PortManagerError.commandFailed(errorOutput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "lsof 查询失败" : errorOutput)
+            // lsof exits with 1 and no diagnostic when a filter matches no sockets.
+            let message = errorOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+            if result.exitCode == 1 && message.isEmpty { return "" }
+            throw PortManagerError.commandFailed(message.isEmpty ? "lsof 查询失败" : message)
         }
         return output
     }

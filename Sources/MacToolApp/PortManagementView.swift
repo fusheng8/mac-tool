@@ -82,7 +82,8 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
         }
     }
 
-    private let manager = PortManager()
+    private let manager: PortManager
+    private var refreshError: String?
     private var usages: [PortUsage] = []
     private var filteredUsages: [PortUsage] = []
     private let placeholder = MacLoadingPlaceholderView(title: "", detail: "")
@@ -109,7 +110,8 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
         updateColumnWidths()
     }
 
-    init() {
+    init(manager: PortManager = PortManager()) {
+        self.manager = manager
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         favoritePorts = Set(UserDefaults.standard.array(forKey: Self.favoritePortsKey) as? [Int] ?? [])
@@ -350,6 +352,9 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
     func refresh() {
         guard !isLoading else { return }
         isLoading = true
+        refreshError = nil
+        statusLabel.toolTip = nil
+        placeholder.toolTip = nil
         refreshButton.isEnabled = false
         statusLabel.stringValue = "正在刷新…"
         if filteredUsages.isEmpty {
@@ -368,15 +373,11 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
                 switch result {
                 case .success(let usages):
                     self.usages = usages
-                    self.applyFilter()
                 case .failure(let error):
                     self.usages = []
-                    self.filteredUsages = []
-                    self.tableView.reloadData()
-                    self.statusLabel.stringValue = "查询失败"
-                    self.placeholder.showMessage(title: "无法读取端口", detail: "点击右上角的刷新按钮重试", loading: false)
-                    self.showAlert(title: "端口查询失败", message: error.localizedDescription)
+                    self.refreshError = error.localizedDescription
                 }
+                self.applyFilter()
             }
         }
     }
@@ -409,6 +410,16 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
         if !filteredUsages.isEmpty { tableView.scrollRowToVisible(0) }
         if isLoading { return }
         placeholder.stopAnimating()
+        // A background refresh can finish after navigation. Keep its error on
+        // this page and preserve it across filter edits until the next retry.
+        if let refreshError {
+            statusLabel.stringValue = "查询失败"
+            statusLabel.toolTip = refreshError
+            placeholder.toolTip = refreshError
+            placeholder.showMessage(title: "无法读取端口，请点击刷新重试",
+                                    detail: String(refreshError.prefix(180)), loading: false)
+            return
+        }
         placeholder.isHidden = !filteredUsages.isEmpty
         if filteredUsages.isEmpty {
             placeholder.showMessage(title: usages.isEmpty ? "未发现监听端口" : "没有匹配的端口",

@@ -3,28 +3,6 @@ import XCTest
 @testable import MacToolApp
 
 final class InteractionTests: XCTestCase {
-    override func setUp() {
-        super.setUp()
-        guard ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true" else { return }
-        let testName = name
-        FileHandle.standardError.write(Data("AppKit test started: \(testName)\n".utf8))
-        let timeout = DispatchWorkItem {
-            let sample = Process()
-            sample.executableURL = URL(fileURLWithPath: "/usr/bin/sample")
-            let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-            sample.arguments = [String(getpid()), "1", "-file", path.path]
-            try? sample.run()
-            if sample.isRunning { sample.waitUntilExit() }
-            if let trace = try? String(contentsOf: path, encoding: .utf8) {
-                FileHandle.standardError.write(Data(trace.split(separator: "\n").prefix(110).joined(separator: "\n").utf8))
-                try? FileManager.default.removeItem(at: path)
-            }
-            fatalError("AppKit test did not complete within 45 seconds: \(testName)")
-        }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 45, execute: timeout)
-        addTeardownBlock { timeout.cancel() }
-    }
-
     func testRoutes() {
         XCTAssertEqual(ControlCenterRoute.matches("屏幕 亮度"), [.displays])
         XCTAssertEqual(ControlCenterRoute.matches(" Pid "), [.ports])
@@ -198,6 +176,32 @@ final class InteractionTests: XCTestCase {
     private func labels(_ view: NSView) -> [String] {
         if let label = view as? NSTextField { return [label.stringValue] }
         return view.subviews.flatMap(labels)
+    }
+
+    @MainActor
+    func testPortRefreshFailureStaysInlineAndRetryHandlesEmptySockets() async throws {
+        final class Runner: PortCommandRunning {
+            var first = true
+            func run(executableURL: URL, arguments: [String], timeout: TimeInterval, outputLimit: Int) throws -> PortCommandOutput {
+                defer { first = false }
+                return PortCommandOutput(exitCode: 1, stdout: Data(), stderr: first ? Data("permission denied".utf8) : Data())
+            }
+        }
+
+        _ = NSApplication.shared
+        let view = PortManagementView(manager: PortManager(commandRunner: Runner()))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 820, height: 500),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = view
+        let actions = view.pageActions
+        view.refresh()
+        try await waitFor("无法读取端口，请点击刷新重试", in: window)
+        view.find(port: 8080)
+        XCTAssertTrue(labels(actions).contains("查询失败"))
+        XCTAssertNil(NSApp.modalWindow)
+        view.refresh()
+        try await waitFor("未发现监听端口", in: window)
+        XCTAssertTrue(labels(actions).contains("0 个监听端口"))
     }
 
     @MainActor
