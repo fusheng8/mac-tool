@@ -1,23 +1,16 @@
 import Foundation
 
 enum ControlCenterRoute: String, CaseIterable, Codable {
-    case overview
-    case clipboard
-    case finder
-    case archive
-    case displays
-    case ports
-    case uninstall
-    case preferences
+    case overview, clipboard, archive, finder, displays, ports, uninstall, preferences
 
     var title: String {
         switch self {
         case .overview: return "概览"
         case .clipboard: return "剪贴板"
-        case .finder: return "Finder 增强"
-        case .archive: return "压缩工具"
+        case .archive: return "压缩与解压"
+        case .finder: return "Finder 右键菜单"
         case .displays: return "显示器"
-        case .ports: return "端口"
+        case .ports: return "端口管理"
         case .uninstall: return "应用卸载"
         case .preferences: return "偏好设置"
         }
@@ -27,8 +20,8 @@ enum ControlCenterRoute: String, CaseIterable, Codable {
         switch self {
         case .overview: return "rectangle.grid.2x2"
         case .clipboard: return "doc.on.clipboard"
-        case .finder: return "folder"
         case .archive: return "archivebox"
+        case .finder: return "folder"
         case .displays: return "display"
         case .ports: return "network"
         case .uninstall: return "trash"
@@ -36,24 +29,36 @@ enum ControlCenterRoute: String, CaseIterable, Codable {
         }
     }
 
-    var searchTerms: [String] {
+    private var keywords: String {
         switch self {
-        case .overview:
-            return ["概览", "状态", "本机", "系统", "overview", "status"]
-        case .clipboard:
-            return ["剪贴板", "复制", "粘贴", "收藏", "历史", "clipboard"]
-        case .finder:
-            return ["finder", "右键", "菜单", "扩展", "打开方式"]
-        case .archive:
-            return ["压缩", "解压", "归档", "zip", "tar", "rar", "7z"]
-        case .displays:
-            return ["显示器", "屏幕", "亮度", "音量", "分辨率", "ddc"]
-        case .ports:
-            return ["端口", "进程", "监听", "网络", "pid", "port"]
-        case .uninstall:
-            return ["应用", "卸载", "残留", "废纸篓", "uninstall"]
-        case .preferences:
-            return ["偏好设置", "设置", "权限", "诊断", "备份", "更新", "icloud"]
+        case .overview: return "系统概览 电脑 信息 状态 本机 负载 内存 磁盘 cpu system overview load memory disk status"
+        case .clipboard: return "剪切 复制 粘贴 收藏 历史 快捷键 暂停 记录 隐私 clipboard paste"
+        case .archive: return "压缩 解压 归档 zip tar rar 7z archive extract compress"
+        case .finder: return "右键 菜单 扩展 打开方式 终端 新建文件 复制路径 context menu"
+        case .displays: return "显示 屏幕 亮度 对比度 音量 分辨率 恢复 外接 关闭 ddc display monitor hidpi"
+        case .ports: return "端口 占用 进程 应用 路径 监听 网络 port pid process tcp udp localhost"
+        case .uninstall: return "卸载 应用 残留 废纸篓 bundle app application uninstall trash"
+        case .preferences: return "设置 通用 配置 导入 导出 备份 同步 诊断 更新 icloud 权限 授权 辅助功能 自动化 扩展 完全磁盘访问 privacy permission accessibility automation full disk files settings"
         }
+    }
+
+    static func matches(_ query: String) -> [Self] {
+        if portNumber(query) != nil { return [.ports] }
+        let words = query.lowercased().split(whereSeparator: \.isWhitespace)
+        return allCases.filter { route in
+            let index = "\(route.title) \(route.keywords)".lowercased()
+            return words.allSatisfy { index.contains($0) }
+        }
+    }
+
+    static func portNumber(_ query: String) -> Int? {
+        let input = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let digits = input.hasPrefix(":") ? input.dropFirst() : input[...]
+        guard digits.allSatisfy(\.isNumber), let port = UInt16(digits), port > 0 else { return nil }
+        return Int(port)
+    }
+
+    static func deepLink(_ page: String) -> Self? {
+        page == "port-management" ? .ports : Self(rawValue: page)
     }
 }

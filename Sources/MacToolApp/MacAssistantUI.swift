@@ -3,49 +3,37 @@ import AppKit
 enum MacAssistantUI {
     enum Color {
         static var window: NSColor {
-            dynamic(
-                light: NSColor(calibratedRed: 0.96, green: 0.97, blue: 0.99, alpha: 0.96),
-                dark: NSColor(calibratedRed: 0.105, green: 0.115, blue: 0.14, alpha: 0.98)
-            )
+            dynamic(light: NSColor(white: 0.975, alpha: 1), dark: NSColor(white: 0.115, alpha: 1))
         }
-
         static var sidebar: NSColor {
-            dynamic(
-                light: NSColor(calibratedRed: 0.91, green: 0.93, blue: 0.97, alpha: 0.78),
-                dark: NSColor(calibratedRed: 0.14, green: 0.155, blue: 0.19, alpha: 0.88)
-            )
+            dynamic(light: NSColor(white: 0.92, alpha: 1), dark: NSColor(white: 0.17, alpha: 1))
         }
-
         static var sidebarSelected: NSColor {
-            let alpha: CGFloat = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? 0.95 : 0.78
-            return dynamic(
-                light: NSColor(calibratedRed: 0.80, green: 0.86, blue: 0.98, alpha: alpha),
-                dark: NSColor(calibratedRed: 0.19, green: 0.29, blue: 0.46, alpha: alpha)
-            )
+            NSColor.controlAccentColor.withAlphaComponent(NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? 0.28 : 0.17)
         }
-
         static var card: NSColor {
-            dynamic(
-                light: NSColor.white.withAlphaComponent(0.86),
-                dark: NSColor(calibratedRed: 0.16, green: 0.17, blue: 0.20, alpha: 0.92)
-            )
+            dynamic(light: .white, dark: NSColor(white: 0.165, alpha: 1))
         }
-
         static var cardHover: NSColor {
-            dynamic(
-                light: NSColor(calibratedRed: 0.94, green: 0.96, blue: 0.99, alpha: 0.92),
-                dark: NSColor(calibratedRed: 0.20, green: 0.22, blue: 0.27, alpha: 0.96)
-            )
+            dynamic(light: NSColor(white: 0.945, alpha: 1), dark: NSColor(white: 0.215, alpha: 1))
         }
 
         static var separator: NSColor {
-            let alpha: CGFloat = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? 0.72 : 0.42
-            return NSColor.separatorColor.withAlphaComponent(alpha)
+            let alpha: CGFloat = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? 0.38 : 0.085
+            return NSColor.labelColor.withAlphaComponent(alpha)
         }
 
         static var hairline: NSColor {
-            let alpha: CGFloat = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? 0.88 : 0.58
-            return NSColor.separatorColor.withAlphaComponent(alpha)
+            let alpha: CGFloat = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? 0.5 : 0.115
+            return NSColor.labelColor.withAlphaComponent(alpha)
+        }
+        static var field: NSColor { dynamic(light: .white, dark: NSColor(white: 0.205, alpha: 1)) }
+        static var accentText: NSColor {
+            NSColor(name: nil) { appearance in
+                let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                return NSColor.controlAccentColor.blended(withFraction: dark ? 0.44 : 0.36,
+                                                         of: dark ? .white : .black) ?? .labelColor
+            }
         }
         static let mutedText = NSColor.secondaryLabelColor
         static let subtleText = NSColor.tertiaryLabelColor
@@ -84,17 +72,120 @@ enum MacAssistantUI {
     }
 
     static func separator() -> NSView {
-        let view = NSView()
-        view.wantsLayer = true
-        view.layer?.backgroundColor = Color.hairline.cgColor
-        view.translatesAutoresizingMaskIntoConstraints = false
+        let view = LayerBackedView(backgroundColor: Color.separator)
         view.heightAnchor.constraint(equalToConstant: 1).isActive = true
         return view
     }
 
 }
 
-final class LayerBackedView: NSView {
+/// Material belongs to navigation, floating panels and actions. Keep dense content
+/// on a quiet surface and let the custom controls retain focus and hit testing.
+final class MacGlassSurface: NSView {
+    enum Placement { case sidebar, panel, action }
+
+    private let placement: Placement
+    private let host = NSView()
+    private let material: NSView
+
+    init(_ content: NSView, placement: Placement, radius: CGFloat? = nil, inset: CGFloat = 0) {
+        self.placement = placement
+        let radius = radius ?? (placement == .panel ? 20 : placement == .sidebar ? 0 : 17)
+        #if compiler(>=6.2)
+        if #available(macOS 26, *) {
+            let glass = NSGlassEffectView()
+            glass.style = .regular
+            glass.cornerRadius = radius
+            glass.contentView = host
+            material = glass
+        } else {
+            material = Self.legacyMaterial(placement)
+        }
+        #else
+        material = Self.legacyMaterial(placement)
+        #endif
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        material.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(material)
+        if let effect = material as? NSVisualEffectView {
+            effect.wantsLayer = true
+            effect.layer?.cornerRadius = radius
+            effect.layer?.masksToBounds = true
+            effect.addSubview(host)
+            host.frame = effect.bounds
+            host.autoresizingMask = [.width, .height]
+        }
+        host.wantsLayer = true
+        host.layer?.cornerCurve = .continuous
+        host.layer?.cornerRadius = radius
+        host.layer?.masksToBounds = true
+        content.translatesAutoresizingMaskIntoConstraints = false
+        host.addSubview(content)
+        NSLayoutConstraint.activate([
+            material.leadingAnchor.constraint(equalTo: leadingAnchor),
+            material.trailingAnchor.constraint(equalTo: trailingAnchor),
+            material.topAnchor.constraint(equalTo: topAnchor),
+            material.bottomAnchor.constraint(equalTo: bottomAnchor),
+            content.leadingAnchor.constraint(equalTo: leadingAnchor, constant: inset),
+            content.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -inset),
+            content.topAnchor.constraint(equalTo: topAnchor, constant: inset),
+            content.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -inset)
+        ])
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(updateMaterial),
+            name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
+        updateMaterial()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    static func installPanel(in window: NSWindow, content: NSView, radius: CGFloat = 0) {
+        let surface = MacGlassSurface(content, placement: .panel, radius: radius)
+        surface.translatesAutoresizingMaskIntoConstraints = true
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.contentView = surface
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateMaterial()
+    }
+
+    @objc private func updateMaterial() {
+        let workspace = NSWorkspace.shared
+        let solid = workspace.accessibilityDisplayShouldReduceTransparency || workspace.accessibilityDisplayShouldIncreaseContrast
+        let base = placement == .sidebar ? MacAssistantUI.Color.sidebar : MacAssistantUI.Color.window
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let opacity: CGFloat = placement == .panel ? 0.46 : placement == .sidebar ? 0.32 : 0
+            host.layer?.backgroundColor = base.withAlphaComponent(solid ? 1 : opacity).cgColor
+            host.layer?.borderColor = NSColor.separatorColor.cgColor
+            host.layer?.borderWidth = solid ? 1 : 0
+        }
+        #if compiler(>=6.2)
+        if #available(macOS 27, *), let glass = material as? NSGlassEffectView {
+            let interactive = placement == .action && !workspace.accessibilityDisplayShouldReduceMotion && !solid
+            #if compiler(>=6.4)
+            glass.effectIsInteractive = interactive
+            #else
+            // The public macOS 27 setter isn't declared in the macOS 26 SDK.
+            if glass.responds(to: NSSelectorFromString("setEffectIsInteractive:")) {
+                glass.setValue(interactive, forKey: "effectIsInteractive")
+            }
+            #endif
+        }
+        #endif
+    }
+
+    private static func legacyMaterial(_ placement: Placement) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = placement == .sidebar ? .sidebar : .popover
+        view.blendingMode = placement == .action ? .withinWindow : .behindWindow
+        return view
+    }
+}
+
+class LayerBackedView: NSView {
     private let storedBackgroundColor: NSColor
     private let storedBorderColor: NSColor?
 
@@ -149,6 +240,14 @@ final class MacLoadingPlaceholderView: NSView {
 
     required init?(coder: NSCoder) {
         fatalError("未实现 init(coder:)")
+    }
+
+    func showMessage(title: String, detail: String, loading: Bool) {
+        titleLabel.stringValue = title
+        detailLabel.stringValue = detail
+        spinner.isHidden = !loading
+        if loading { spinner.startAnimating() } else { spinner.stopAnimating() }
+        isHidden = false
     }
 
     func startAnimating() {
@@ -332,10 +431,15 @@ final class MacSwitchControl: NSControl {
         setAccessibilityValue(false)
     }
 
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        effectiveAppearance.performAsCurrentDrawingAppearance { updateLayers(animated: false) }
+    }
+
     private func updateLayers(animated: Bool) {
         let isOn = state == .on
         let enabledAlpha: CGFloat = isEnabled ? 1 : 0.45
-        let trackColor = (isOn ? MacAssistantUI.Color.green : NSColor(calibratedRed: 0.78, green: 0.80, blue: 0.84, alpha: 1))
+        let trackColor = (isOn ? MacAssistantUI.Color.green : NSColor.systemGray.withAlphaComponent(0.48))
             .withAlphaComponent(enabledAlpha)
             .cgColor
         let knobSize = max(18, bounds.height - 4)
@@ -361,7 +465,7 @@ final class MacCheckboxControl: NSControl {
         }
     }
 
-    var tintColor = MacAssistantUI.Color.blue {
+    var tintColor = NSColor.controlAccentColor {
         didSet { needsDisplay = true }
     }
 
@@ -390,8 +494,13 @@ final class MacCheckboxControl: NSControl {
             super.keyDown(with: event)
             return
         }
+        _ = accessibilityPerformPress()
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        guard isEnabled else { return false }
         state = state == .on ? .off : .on
-        sendAction(action, to: target)
+        return sendAction(action, to: target)
     }
 
     override var isEnabled: Bool {
@@ -415,10 +524,7 @@ final class MacCheckboxControl: NSControl {
         guard isEnabled else { return }
         let shouldToggle = isPressed && bounds.contains(convert(event.locationInWindow, from: nil))
         isPressed = false
-        if shouldToggle {
-            state = state == .on ? .off : .on
-            sendAction(action, to: target)
-        }
+        if shouldToggle { _ = accessibilityPerformPress() }
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -427,9 +533,9 @@ final class MacCheckboxControl: NSControl {
         let rect = bounds.insetBy(dx: 0.75, dy: 0.75)
         let path = NSBezierPath(roundedRect: rect, xRadius: 5, yRadius: 5)
         let selected = state == .on
-        (selected ? tintColor.withAlphaComponent(isPressed ? 0.24 : 0.18) : NSColor.white.withAlphaComponent(0.86 * enabledAlpha)).setFill()
+        (selected ? tintColor.withAlphaComponent(isPressed ? 0.24 : 0.18) : MacAssistantUI.Color.field.withAlphaComponent(0.86 * enabledAlpha)).setFill()
         path.fill()
-        (selected ? tintColor : MacAssistantUI.Color.hairline).withAlphaComponent(enabledAlpha).setStroke()
+        (selected ? tintColor.withAlphaComponent(enabledAlpha) : MacAssistantUI.Color.hairline).setStroke()
         path.lineWidth = 1.5
         path.stroke()
 
@@ -461,7 +567,23 @@ final class MacCheckboxControl: NSControl {
 final class SidebarNavItem: NSControl {
     private let iconView = NSImageView()
     private let titleLabel = NSTextField(labelWithString: "")
-    private let normalTint = NSColor.secondaryLabelColor
+    private let normalTint = NSColor.labelColor
+    private var hovering = false { didSet { updateBackground() } }
+    override func mouseEntered(with event: NSEvent) { hovering = true }
+    override func mouseExited(with event: NSEvent) { hovering = false }
+    private var selected = false
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateBackground()
+    }
+
+    private func updateBackground() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let background = selected ? MacAssistantUI.Color.sidebarSelected : NSColor.labelColor.withAlphaComponent(hovering ? 0.06 : 0)
+            layer?.backgroundColor = background.cgColor
+        }
+    }
 
     init(title: String, symbolName: String) {
         super.init(frame: .zero)
@@ -487,18 +609,20 @@ final class SidebarNavItem: NSControl {
     }
 
     func setSelected(_ selected: Bool, accentColor: NSColor) {
-        layer?.backgroundColor = selected ? MacAssistantUI.Color.sidebarSelected.cgColor : NSColor.clear.cgColor
-        iconView.contentTintColor = accentColor
-        titleLabel.textColor = selected ? MacAssistantUI.Color.blue : normalTint
+        self.selected = selected
+        setAccessibilitySelected(selected)
+        updateBackground()
+        iconView.contentTintColor = selected ? MacAssistantUI.Color.accentText : accentColor
+        titleLabel.textColor = selected ? MacAssistantUI.Color.accentText : normalTint
         titleLabel.font = .systemFont(ofSize: 13, weight: selected ? .semibold : .medium)
     }
 
     private func setup(title: String, symbolName: String) {
         wantsLayer = true
-        layer?.cornerRadius = 7
-        layer?.cornerCurve = .continuous
+        layer?.cornerRadius = 18
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.activeInKeyWindow, .inVisibleRect, .mouseEnteredAndExited], owner: self))
         translatesAutoresizingMaskIntoConstraints = false
-        heightAnchor.constraint(equalToConstant: 30).isActive = true
+        heightAnchor.constraint(equalToConstant: 36).isActive = true
         focusRingType = .exterior
         setAccessibilityElement(true)
         setAccessibilityRole(.button)
@@ -517,7 +641,7 @@ final class SidebarNavItem: NSControl {
         addSubview(titleLabel)
 
         NSLayoutConstraint.activate([
-            iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
             iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
             iconView.widthAnchor.constraint(equalToConstant: 16),
             iconView.heightAnchor.constraint(equalToConstant: 16),
@@ -538,23 +662,30 @@ final class MacSearchField: NSControl, NSTextInputClient {
 
     var text = "" {
         didSet {
+            cursor = text.utf16.count
+            anchor = cursor
             needsDisplay = true
-            setAccessibilityValue(text)
+            setAccessibilityValue(isSecure ? "" : text)
             NSAccessibility.post(element: self, notification: .valueChanged)
-            onChange?(text)
+            if oldValue != text { onChange?(text) }
         }
     }
 
     var onChange: ((String) -> Void)?
     var onKeyCommand: ((NSEvent) -> Bool)?
-    var onCompositionChange: ((Bool) -> Void)?
     private var isFocused = false
-    private var markedText = "" {
-        didSet {
-            if oldValue.isEmpty != markedText.isEmpty {
-                onCompositionChange?(!markedText.isEmpty)
-            }
-        }
+    private var markedText = ""
+    private var cursor = 0
+    private var anchor = 0
+    private var selection: NSRange {
+        NSRange(location: min(cursor, anchor), length: abs(cursor - anchor))
+    }
+    private var inputFont: NSFont { .systemFont(ofSize: 13) }
+    private var canClear: Bool { showsSearchIcon && !text.isEmpty && !hasMarkedText() }
+    private var clearRect: NSRect { NSRect(x: bounds.width - 26, y: 0, width: 26, height: bounds.height) }
+    private var textArea: NSRect {
+        let x: CGFloat = showsSearchIcon ? 31 : 10
+        return NSRect(x: x, y: floor((bounds.height - 18) / 2), width: max(0, bounds.width - x - (canClear ? 26 : 10)), height: 18)
     }
     private var markedSelectedRange = NSRange(location: 0, length: 0)
     private var showsCaret = false
@@ -594,6 +725,7 @@ final class MacSearchField: NSControl, NSTextInputClient {
 
     override func resignFirstResponder() -> Bool {
         isFocused = false
+        anchor = cursor
         markedText = ""
         inputContext?.discardMarkedText()
         stopCaretBlink()
@@ -601,71 +733,160 @@ final class MacSearchField: NSControl, NSTextInputClient {
         return true
     }
 
+    func focusForEditing(selectAll: Bool = false) {
+        window?.makeFirstResponder(self)
+        if selectAll {
+            anchor = 0
+            cursor = text.utf16.count
+            needsDisplay = true
+        }
+    }
+
     override func mouseDown(with event: NSEvent) {
         guard isEnabled else { return }
-        window?.makeFirstResponder(self)
+        focusForEditing()
+        let point = convert(event.locationInWindow, from: nil)
+        if canClear && clearRect.contains(point) { text = ""; return }
+        if hasMarkedText() { return }
+        if event.clickCount > 1 { focusForEditing(selectAll: true); return }
+        move(to: offset(at: point.x), extending: event.modifierFlags.contains(.shift))
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard isEnabled, !hasMarkedText() else { return }
+        move(to: offset(at: convert(event.locationInWindow, from: nil).x), extending: true)
     }
 
     override func keyDown(with event: NSEvent) {
         guard isEnabled else { return }
+        if hasMarkedText() { _ = inputContext?.handleEvent(event); return }
+        if onKeyCommand?(event) == true { return }
         if event.keyCode == 48 {
-            if event.modifierFlags.contains(.shift) {
-                window?.selectPreviousKeyView(self)
-            } else {
-                window?.selectNextKeyView(self)
-            }
+            if event.modifierFlags.contains(.shift) { window?.selectPreviousKeyView(self) }
+            else { window?.selectNextKeyView(self) }
             return
         }
-        if hasMarkedText(), inputContext?.handleEvent(event) == true {
-            return
+        if !handleTextInput(from: event) { super.keyDown(with: event) }
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if window?.firstResponder === self, !hasMarkedText(), event.modifierFlags.contains(.command),
+           handleTextInput(from: event) { return true }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    private func move(to position: Int, extending: Bool = false) {
+        cursor = min(max(0, position), text.utf16.count)
+        if !extending { anchor = cursor }
+        showsCaret = true
+        needsDisplay = true
+    }
+
+    private func boundary(backward: Bool, flags: NSEvent.ModifierFlags) -> Int {
+        let string = text as NSString
+        if string.length == 0 { return 0 }
+        if flags.contains(.command) { return backward ? 0 : string.length }
+        if flags.contains(.option) {
+            return NSAttributedString(string: text).nextWord(from: cursor, forward: !backward)
         }
-        if onKeyCommand?(event) == true {
-            return
+        if backward {
+            return cursor == 0 ? 0 : string.rangeOfComposedCharacterSequence(at: cursor - 1).location
         }
-        if handleTextInput(from: event) {
-            return
-        }
+        return cursor == string.length ? cursor : NSMaxRange(string.rangeOfComposedCharacterSequence(at: cursor))
     }
 
     @discardableResult
     func handleTextInput(from event: NSEvent) -> Bool {
-        if hasMarkedText(), inputContext?.handleEvent(event) == true {
+        guard isEnabled else { return false }
+        if hasMarkedText() { return inputContext?.handleEvent(event) == true }
+        let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
+        switch event.keyCode {
+        case 51, 117:
+            if selection.length == 0 { move(to: boundary(backward: event.keyCode == 51, flags: flags), extending: true) }
+            replace(selection, with: "")
+            return true
+        case 123, 124:
+            let back = event.keyCode == 123
+            if selection.length > 0 && flags.isEmpty {
+                move(to: back ? selection.location : NSMaxRange(selection))
+            } else {
+                move(to: boundary(backward: back, flags: flags), extending: flags.contains(.shift))
+            }
+            return true
+        case 53:
+            if canClear { text = "" } else { window?.makeFirstResponder(nil) }
+            return true
+        default: break
+        }
+        if flags == .command {
+            switch event.charactersIgnoringModifiers?.lowercased() {
+            case "a": focusForEditing(selectAll: true)
+            case "v":
+                if let value = NSPasteboard.general.string(forType: .string) {
+                    replace(selection, with: value.components(separatedBy: .newlines).joined(separator: " "))
+                }
+            case "c", "x":
+                guard !isSecure, selection.length > 0 else { return true }
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString((text as NSString).substring(with: selection), forType: .string)
+                if event.keyCode == 7 { replace(selection, with: "") }
+            default: return false
+            }
             return true
         }
-        if event.keyCode == 51 {
-            guard !text.isEmpty else { return true }
-            text.removeLast()
-            return true
-        }
-        if event.keyCode == 53 {
-            window?.makeFirstResponder(nil)
-            return true
-        }
-        if event.modifierFlags.contains(.command),
-           event.charactersIgnoringModifiers?.lowercased() == "a" {
-            text = ""
-            return true
-        }
-        if inputContext?.handleEvent(event) == true {
-            return true
-        }
-        guard let characters = event.characters, !characters.isEmpty else { return false }
-        let scalarSet = CharacterSet.controlCharacters
-        let visible = String(characters.unicodeScalars.filter { !scalarSet.contains($0) })
-        guard !visible.isEmpty else { return false }
-        text += visible
+        guard !flags.contains(.command), !flags.contains(.control) else { return false }
+        if inputContext?.handleEvent(event) == true { return true }
+        guard let characters = event.characters, !characters.isEmpty,
+              !characters.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) || (0xF700...0xF8FF).contains($0.value) }) else { return false }
+        replace(selection, with: characters)
         return true
+    }
+
+    private func replace(_ range: NSRange, with value: String) {
+        guard range.location <= text.utf16.count, range.length <= text.utf16.count - range.location else { return }
+        text = (text as NSString).replacingCharacters(in: range, with: value)
+        move(to: range.location + value.utf16.count)
+    }
+
+    private var composed: NSString {
+        hasMarkedText() ? (text as NSString).replacingCharacters(in: selection, with: markedText) as NSString : text as NSString
+    }
+
+    private func display(_ value: String) -> String {
+        isSecure ? String(repeating: "•", count: value.count) : value
+    }
+
+    private func width(to index: Int) -> CGFloat {
+        let string = composed
+        let prefix = display(string.substring(to: min(index, string.length)))
+        return (prefix as NSString).size(withAttributes: [.font: inputFont]).width
+    }
+
+    private var insertionPoint: Int { hasMarkedText() ? selection.location + markedSelectedRange.location : cursor }
+    private var textOrigin: CGFloat {
+        textArea.minX - max(0, width(to: insertionPoint) + 2 - textArea.width)
+    }
+
+    private func offset(at x: CGFloat) -> Int {
+        let origin = textOrigin
+        var lower = 0, upper = text.utf16.count
+        while lower < upper {
+            let range = (text as NSString).rangeOfComposedCharacterSequence(at: (lower + upper) / 2)
+            let middle = (width(to: range.location) + width(to: NSMaxRange(range))) / 2
+            if x < origin + middle { upper = range.location } else { lower = NSMaxRange(range) }
+        }
+        return lower
     }
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
 
         let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
-        let path = NSBezierPath(roundedRect: rect, xRadius: 7, yRadius: 7)
+        let path = NSBezierPath(roundedRect: rect, xRadius: rect.height / 2, yRadius: rect.height / 2)
         let enabledAlpha: CGFloat = isEnabled ? 1 : 0.42
-        NSColor.white.withAlphaComponent(0.70 * enabledAlpha).setFill()
+        MacAssistantUI.Color.field.withAlphaComponent(0.70 * enabledAlpha).setFill()
         path.fill()
-        (isFocused ? MacAssistantUI.Color.blue.withAlphaComponent(0.70) : NSColor(calibratedRed: 0.66, green: 0.69, blue: 0.74, alpha: 0.86 * enabledAlpha)).setStroke()
+        (isFocused ? NSColor.controlAccentColor.withAlphaComponent(0.70) : MacAssistantUI.Color.separator).setStroke()
         path.lineWidth = 1
         path.stroke()
 
@@ -673,7 +894,7 @@ final class MacSearchField: NSControl, NSTextInputClient {
             let tintedIcon = NSImage(size: icon.size)
             tintedIcon.lockFocus()
             icon.draw(in: NSRect(origin: .zero, size: icon.size), from: .zero, operation: .sourceOver, fraction: 1)
-            NSColor.secondaryLabelColor.withAlphaComponent(enabledAlpha).setFill()
+            NSColor.secondaryLabelColor.setFill()
             NSRect(origin: .zero, size: icon.size).fill(using: .sourceAtop)
             tintedIcon.unlockFocus()
 
@@ -681,42 +902,31 @@ final class MacSearchField: NSControl, NSTextInputClient {
             tintedIcon.draw(in: iconRect, from: .zero, operation: .sourceOver, fraction: 1)
         }
 
-        let rawDisplayText = text + markedText
-        let displayText = isSecure && !rawDisplayText.isEmpty
-            ? String(repeating: "•", count: rawDisplayText.count)
-            : rawDisplayText
-        let isPlaceholderVisible = displayText.isEmpty
-        let value = isPlaceholderVisible ? placeholder : displayText
-        let color = (isPlaceholderVisible ? NSColor.secondaryLabelColor : NSColor.labelColor).withAlphaComponent(enabledAlpha)
-        let attributes: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
-            .foregroundColor: color
-        ]
-        let textSize = (value as NSString).size(withAttributes: attributes)
-        let leadingInset: CGFloat = showsSearchIcon ? 34 : 10
-        let textRect = NSRect(x: leadingInset, y: floor((bounds.height - textSize.height) / 2), width: bounds.width - leadingInset - 10, height: ceil(textSize.height))
-        if markedText.isEmpty || isPlaceholderVisible {
-            value.draw(in: textRect, withAttributes: attributes)
-        } else {
-            let attributedValue = NSMutableAttributedString(string: value, attributes: attributes)
-            attributedValue.addAttribute(
-                .underlineStyle,
-                value: NSUnderlineStyle.single.rawValue,
-                range: NSRange(location: (text as NSString).length, length: (markedText as NSString).length)
-            )
-            attributedValue.draw(in: textRect)
+        if canClear, let icon = MacAssistantUI.symbol("xmark.circle.fill", pointSize: 12) {
+            let image = icon.withSymbolConfiguration(.init(paletteColors: [.secondaryLabelColor])) ?? icon
+            image.draw(in: NSRect(x: clearRect.midX - 7, y: bounds.midY - 7, width: 14, height: 14),
+                       from: .zero, operation: .sourceOver, fraction: 1)
         }
-
-        if isFocused && showsCaret {
-            let width = min((value as NSString).size(withAttributes: attributes).width, textRect.width)
-            let caretX = displayText.isEmpty ? textRect.minX : textRect.minX + width + 1
-            let caret = NSBezierPath()
-            caret.move(to: NSPoint(x: caretX, y: textRect.minY + 2))
-            caret.line(to: NSPoint(x: caretX, y: textRect.maxY - 2))
-            MacAssistantUI.Color.blue.setStroke()
-            caret.lineWidth = 1
-            caret.stroke()
+        let value = display(composed as String)
+        let color = value.isEmpty ? NSColor.secondaryLabelColor : NSColor.labelColor
+        let string = NSMutableAttributedString(string: value.isEmpty ? placeholder : value,
+            attributes: [.font: inputFont, .foregroundColor: isEnabled ? color : NSColor.disabledControlTextColor])
+        if hasMarkedText(), !isSecure {
+            string.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, range: markedRange())
         }
+        NSGraphicsContext.saveGraphicsState()
+        textArea.clip()
+        if isFocused, selection.length > 0, !hasMarkedText() {
+            let start = width(to: selection.location)
+            NSColor.selectedTextBackgroundColor.setFill()
+            NSRect(x: textOrigin + start, y: textArea.minY, width: width(to: NSMaxRange(selection)) - start, height: textArea.height).fill()
+        }
+        string.draw(at: NSPoint(x: textOrigin, y: floor(bounds.midY - string.size().height / 2)))
+        if isFocused, showsCaret, selection.length == 0 || hasMarkedText() {
+            MacAssistantUI.Color.blue.setFill()
+            caretRect().fill()
+        }
+        NSGraphicsContext.restoreGraphicsState()
     }
 
     private func setup() {
@@ -749,21 +959,16 @@ final class MacSearchField: NSControl, NSTextInputClient {
     }
 
     func insertText(_ string: Any, replacementRange: NSRange) {
-        let inserted = plainString(from: string)
-        markedText = ""
-        markedSelectedRange = NSRange(location: 0, length: 0)
-        if replacementRange.location != NSNotFound {
-            text = replacingDisplayText(in: replacementRange, with: inserted)
-        } else {
-            text += inserted
-        }
+        let range = replacementRange.location == NSNotFound || hasMarkedText() ? selection : replacementRange
+        unmarkText()
+        replace(range, with: plainString(from: string))
     }
 
     override func doCommand(by selector: Selector) {
         switch NSStringFromSelector(selector) {
         case "deleteBackward:":
-            guard !text.isEmpty else { return }
-            text.removeLast()
+            if selection.length == 0 { move(to: boundary(backward: true, flags: []), extending: true) }
+            replace(selection, with: "")
         case "cancelOperation:":
             markedText = ""
             markedSelectedRange = NSRange(location: 0, length: 0)
@@ -775,8 +980,9 @@ final class MacSearchField: NSControl, NSTextInputClient {
 
     func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
         let replacement = plainString(from: string)
-        if replacementRange.location != NSNotFound {
-            text = replacingDisplayText(in: replacementRange, with: "")
+        if !hasMarkedText(), replacementRange.location <= text.utf16.count, replacementRange.length <= text.utf16.count - replacementRange.location {
+            anchor = replacementRange.location
+            cursor = NSMaxRange(replacementRange)
         }
         markedText = replacement
         markedSelectedRange = selectedRange
@@ -790,12 +996,12 @@ final class MacSearchField: NSControl, NSTextInputClient {
     }
 
     func selectedRange() -> NSRange {
-        NSRange(location: (text as NSString).length + markedSelectedRange.location, length: markedSelectedRange.length)
+        hasMarkedText() ? NSRange(location: insertionPoint, length: markedSelectedRange.length) : selection
     }
 
     func markedRange() -> NSRange {
         guard hasMarkedText() else { return NSRange(location: NSNotFound, length: 0) }
-        return NSRange(location: (text as NSString).length, length: (markedText as NSString).length)
+        return NSRange(location: selection.location, length: markedText.utf16.count)
     }
 
     func hasMarkedText() -> Bool {
@@ -803,7 +1009,8 @@ final class MacSearchField: NSControl, NSTextInputClient {
     }
 
     func attributedSubstring(forProposedRange range: NSRange, actualRange: NSRangePointer?) -> NSAttributedString? {
-        let nsString = (text + markedText) as NSString
+        guard !isSecure, range.location != NSNotFound else { return nil }
+        let nsString = composed
         let validRange = NSIntersectionRange(range, NSRange(location: 0, length: nsString.length))
         guard validRange.length > 0 else { return nil }
         actualRange?.pointee = validRange
@@ -822,7 +1029,8 @@ final class MacSearchField: NSControl, NSTextInputClient {
     }
 
     func characterIndex(for point: NSPoint) -> Int {
-        ((text + markedText) as NSString).length
+        guard let window else { return NSNotFound }
+        return offset(at: convert(window.convertPoint(fromScreen: point), from: nil).x)
     }
 
     private func plainString(from value: Any) -> String {
@@ -832,24 +1040,8 @@ final class MacSearchField: NSControl, NSTextInputClient {
         return value as? String ?? ""
     }
 
-    private func replacingDisplayText(in range: NSRange, with replacement: String) -> String {
-        let nsString = (text + markedText) as NSString
-        let validRange = NSIntersectionRange(range, NSRange(location: 0, length: nsString.length))
-        return nsString.replacingCharacters(in: validRange, with: replacement)
-    }
-
     private func caretRect() -> NSRect {
-        let displayText = text + markedText
-        let attributes: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 13, weight: .semibold)
-        ]
-        let measuredText = displayText.isEmpty ? " " : displayText
-        let height = ceil((measuredText as NSString).size(withAttributes: attributes).height)
-        let leadingInset: CGFloat = showsSearchIcon ? 34 : 10
-        let textRect = NSRect(x: leadingInset, y: floor((bounds.height - height) / 2), width: bounds.width - leadingInset - 10, height: height)
-        let width = min((displayText as NSString).size(withAttributes: attributes).width, textRect.width)
-        let x = displayText.isEmpty ? textRect.minX : textRect.minX + width + 1
-        return NSRect(x: x, y: textRect.minY, width: 1, height: textRect.height)
+        NSRect(x: floor(textOrigin + width(to: insertionPoint)), y: textArea.minY + 1, width: 1, height: textArea.height - 2)
     }
 }
 
@@ -898,7 +1090,11 @@ final class MacIconButton: NSControl {
             super.keyDown(with: event)
             return
         }
-        sendAction(action, to: target)
+        _ = accessibilityPerformPress()
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        isEnabled && sendAction(action, to: target)
     }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
@@ -986,12 +1182,12 @@ final class MacIconButton: NSControl {
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
         guard let icon = MacAssistantUI.symbol(symbolName, pointSize: 14, weight: .semibold) else { return }
-        let chrome = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 7, yRadius: 7)
+        let chrome = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: bounds.height / 2, yRadius: bounds.height / 2)
         switch style {
         case .filled:
-            (isPressed ? MacAssistantUI.Color.blue.withAlphaComponent(0.13) : NSColor.white.withAlphaComponent(0.78)).setFill()
+            (isPressed ? MacAssistantUI.Color.blue.withAlphaComponent(0.13) : MacAssistantUI.Color.field.withAlphaComponent(0.78)).setFill()
             chrome.fill()
-            MacAssistantUI.Color.hairline.withAlphaComponent(isEnabled ? 1 : 0.45).setStroke()
+            MacAssistantUI.Color.hairline.setStroke()
             chrome.lineWidth = 1
             chrome.stroke()
         case .subtle:
@@ -1049,6 +1245,20 @@ final class MacIconButton: NSControl {
 }
 
 final class MacTextButton: NSControl {
+    private var glassBacked = false
+    private var hovered = false { didSet { needsDisplay = true } }
+
+    override func mouseEntered(with event: NSEvent) { hovered = true }
+    override func mouseExited(with event: NSEvent) { hovered = false }
+    override func accessibilityPerformPress() -> Bool {
+        isEnabled && sendAction(action, to: target)
+    }
+
+    func glassAction() -> NSView {
+        glassBacked = true
+        return MacGlassSurface(self, placement: .action, radius: 15)
+    }
+
     enum Role {
         case neutral
         case primary
@@ -1076,6 +1286,12 @@ final class MacTextButton: NSControl {
 
     private var isPressed = false {
         didSet { needsDisplay = true }
+    }
+
+    convenience init(title: String, target: AnyObject?, action: Selector?) {
+        self.init(title: title)
+        self.target = target
+        self.action = action
     }
 
     init(title: String, symbolName: String? = nil, role: Role = .neutral) {
@@ -1140,21 +1356,29 @@ final class MacTextButton: NSControl {
         let tint = roleTint
         let enabledAlpha: CGFloat = isEnabled ? 1 : 0.42
         let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
-        let path = NSBezierPath(roundedRect: rect, xRadius: 7, yRadius: 7)
+        let path = NSBezierPath(roundedRect: rect, xRadius: rect.height / 2, yRadius: rect.height / 2)
 
         switch role {
+        case .neutral where glassBacked:
+            NSColor.labelColor.withAlphaComponent(isPressed ? 0.12 : (hovered && isEnabled ? 0.055 : 0)).setFill()
+        case .neutral where hovered && isEnabled && !isPressed:
+            MacAssistantUI.Color.cardHover.setFill()
         case .neutral:
-            (isPressed ? tint.withAlphaComponent(0.12) : NSColor.white.withAlphaComponent(0.84 * enabledAlpha)).setFill()
-        case .primary, .destructive:
+            (isPressed ? tint.withAlphaComponent(0.12) : MacAssistantUI.Color.field.withAlphaComponent(0.84 * enabledAlpha)).setFill()
+        case .primary:
+            NSColor.controlAccentColor.withAlphaComponent(isPressed ? 0.72 : enabledAlpha).setFill()
+        case .destructive:
             (isPressed ? tint.withAlphaComponent(0.22) : tint.withAlphaComponent(0.11 * enabledAlpha)).setFill()
         }
         path.fill()
-        (isPressed ? tint.withAlphaComponent(0.52) : MacAssistantUI.Color.hairline.withAlphaComponent(enabledAlpha)).setStroke()
-        path.lineWidth = 1
-        path.stroke()
+        if !glassBacked && role != .primary {
+            MacAssistantUI.Color.hairline.setStroke()
+            path.lineWidth = 1
+            path.stroke()
+        }
 
         let font = NSFont.systemFont(ofSize: 12, weight: .semibold)
-        let textColor = isEnabled ? tint : NSColor.tertiaryLabelColor
+        let textColor = role == .primary ? NSColor.alternateSelectedControlTextColor : (isEnabled ? tint : .tertiaryLabelColor)
         let attributes: [NSAttributedString.Key: Any] = [
             .font: font,
             .foregroundColor: textColor
@@ -1188,13 +1412,14 @@ final class MacTextButton: NSControl {
         case .neutral:
             return NSColor.labelColor
         case .primary:
-            return MacAssistantUI.Color.blue
+            return MacAssistantUI.Color.accentText
         case .destructive:
             return NSColor.systemRed
         }
     }
 
     private func setup() {
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.activeInKeyWindow, .inVisibleRect, .mouseEnteredAndExited], owner: self))
         translatesAutoresizingMaskIntoConstraints = false
         heightAnchor.constraint(equalToConstant: 30).isActive = true
         focusRingType = .exterior
@@ -1250,8 +1475,8 @@ final class MacSegmentButton: NSControl {
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
         if selected {
-            let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 6, yRadius: 6)
-            NSColor.white.setFill()
+            let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: bounds.height / 2, yRadius: bounds.height / 2)
+            MacAssistantUI.Color.field.setFill()
             path.fill()
         }
 
@@ -1342,10 +1567,10 @@ final class MacSelectControl: NSControl {
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
-        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 6, yRadius: 6)
-        NSColor.white.withAlphaComponent(isEnabled ? 0.85 : 0.45).setFill()
+        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: bounds.height / 2, yRadius: bounds.height / 2)
+        MacAssistantUI.Color.field.withAlphaComponent(isEnabled ? 0.85 : 0.45).setFill()
         path.fill()
-        MacAssistantUI.Color.hairline.withAlphaComponent(isEnabled ? 1 : 0.45).setStroke()
+        MacAssistantUI.Color.hairline.setStroke()
         path.lineWidth = 1
         path.stroke()
 
@@ -1497,7 +1722,7 @@ private final class MacSelectMenuItemControl: NSControl {
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
         if selected || isPressed {
-            let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 6, yRadius: 6)
+            let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: bounds.height / 2, yRadius: bounds.height / 2)
             MacAssistantUI.Color.blue.withAlphaComponent(isPressed ? 0.15 : 0.10).setFill()
             path.fill()
         }
@@ -1529,7 +1754,6 @@ final class MacNumberControl: NSControl {
             setAccessibilityValue(value)
             if oldValue != value {
                 NSAccessibility.post(element: self, notification: .valueChanged)
-                onChange?(value)
             }
         }
     }
@@ -1567,48 +1791,59 @@ final class MacNumberControl: NSControl {
 
     override func resignFirstResponder() -> Bool {
         isFocused = false
+        if let draft { commit(Int(draft) ?? value) }
         stopCaretBlink()
         needsDisplay = true
         return true
+    }
+
+    private var draft: String?
+
+    private func commit(_ proposed: Int) {
+        draft = nil
+        let previous = value
+        value = proposed
+        if value != previous { onChange?(value) }
     }
 
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
         let point = convert(event.locationInWindow, from: nil)
         if point.x > bounds.width - 22 {
-            value += point.y > bounds.midY ? increment : -increment
+            commit(value + (point.y > bounds.midY ? increment : -increment))
+        } else {
+            draft = nil
+            needsDisplay = true
         }
     }
 
     override func keyDown(with event: NSEvent) {
         switch event.keyCode {
-        case 51:
-            value /= 10
-        case 126:
-            value += increment
-        case 125:
-            value -= increment
+        case 51: draft = String((draft ?? "").dropLast())
+        case 126: commit(value + increment)
+        case 125: commit(value - increment)
+        case 53: draft = nil; window?.makeFirstResponder(nil)
+        case 36, 76: window?.makeFirstResponder(nil)
+        case 48: window?.selectNextKeyView(self)
+        case 0 where event.modifierFlags.contains(.command): draft = nil
         default:
-            guard let chars = event.characters else { return }
-            let digits = chars.filter(\.isNumber)
-            guard !digits.isEmpty else { return }
-            let candidate = "\(value)\(digits)"
-            if let parsed = Int(candidate) {
-                value = parsed
-            }
+            guard let chars = event.characters, chars.allSatisfy({ $0.isASCII && $0.isNumber }) else { return }
+            let input = (draft ?? "") + chars
+            if input.count <= String(maxValue).count { draft = input }
         }
+        needsDisplay = true
     }
 
     override func draw(_ dirtyRect: NSRect) {
         let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
-        let path = NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6)
-        NSColor.white.withAlphaComponent(0.85).setFill()
+        let path = NSBezierPath(roundedRect: rect, xRadius: bounds.height / 2, yRadius: bounds.height / 2)
+        MacAssistantUI.Color.field.withAlphaComponent(0.85).setFill()
         path.fill()
-        (isFocused ? MacAssistantUI.Color.blue.withAlphaComponent(0.65) : MacAssistantUI.Color.hairline).setStroke()
+        (isFocused ? NSColor.controlAccentColor.withAlphaComponent(0.65) : MacAssistantUI.Color.hairline).setStroke()
         path.lineWidth = isFocused ? 1.5 : 1
         path.stroke()
 
-        let text = "\(value)"
+        let text = draft ?? "\(value)"
         let attributes: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 13, weight: .medium),
             .foregroundColor: NSColor.labelColor
@@ -1620,9 +1855,13 @@ final class MacNumberControl: NSControl {
             width: size.width,
             height: size.height
         )
+        if isFocused && draft == nil {
+            NSColor.selectedTextBackgroundColor.setFill()
+            textRect.insetBy(dx: -2, dy: -1).fill()
+        }
         text.draw(in: textRect, withAttributes: attributes)
 
-        if isFocused && showsCaret {
+        if isFocused && showsCaret && draft != nil {
             let caretX = min(textRect.maxX + 2, bounds.width - 24)
             let caret = NSBezierPath()
             caret.move(to: NSPoint(x: caretX, y: textRect.minY + 2))
@@ -1633,7 +1872,8 @@ final class MacNumberControl: NSControl {
         }
 
         if let icon = MacAssistantUI.symbol("chevron.up.chevron.down", pointSize: 10, weight: .semibold) {
-            icon.draw(in: NSRect(x: bounds.width - 18, y: (bounds.height - 12) / 2, width: 12, height: 12))
+            let image = icon.withSymbolConfiguration(.init(paletteColors: [.secondaryLabelColor])) ?? icon
+            image.draw(in: NSRect(x: bounds.width - 18, y: (bounds.height - 12) / 2, width: 12, height: 12))
         }
     }
 
@@ -1773,5 +2013,118 @@ final class MacSliderControl: NSControl {
         let fraction = min(1, max(0, (point.x - 7) / max(1, bounds.width - 14)))
         value = minValue + Double(fraction) * (maxValue - minValue)
         sendAction(action, to: target)
+    }
+}
+
+/// A single focusable target for a task, including its live status.
+final class MacActionTile: NSControl {
+    private let detailLabel = MacAssistantUI.title("", size: 12, weight: .regular)
+    private var hovered = false { didSet { needsDisplay = true } }
+    private var pressed = false { didSet { needsDisplay = true } }
+    private var tracking: NSTrackingArea?
+    var onActivate: (() -> Void)?
+
+    init(title: String, detail: String, symbol: String, tint: NSColor, compact: Bool) {
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
+        setAccessibilityLabel(title)
+        let badge = LayerBackedView(backgroundColor: tint.withAlphaComponent(0.12), cornerRadius: 10)
+        let icon = NSImageView()
+        icon.image = MacAssistantUI.symbol(symbol, pointSize: 18)
+        icon.contentTintColor = tint
+        icon.translatesAutoresizingMaskIntoConstraints = false
+        badge.addSubview(icon)
+        let label = MacAssistantUI.title(title)
+        let arrow = NSImageView()
+        arrow.image = MacAssistantUI.symbol("chevron.right", pointSize: 11)
+        arrow.contentTintColor = .tertiaryLabelColor
+        arrow.translatesAutoresizingMaskIntoConstraints = false
+        for view in [badge, label, detailLabel, arrow] { addSubview(view) }
+        for field in [label, detailLabel] {
+            field.lineBreakMode = .byTruncatingTail
+            field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            field.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        }
+        detailLabel.textColor = .secondaryLabelColor
+        setDetail(detail)
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: compact ? 112 : 82),
+            badge.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
+            badge.widthAnchor.constraint(equalToConstant: compact ? 32 : 42),
+            badge.heightAnchor.constraint(equalTo: badge.widthAnchor),
+            icon.centerXAnchor.constraint(equalTo: badge.centerXAnchor),
+            icon.centerYAnchor.constraint(equalTo: badge.centerYAnchor),
+            arrow.widthAnchor.constraint(equalToConstant: 12),
+            arrow.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
+            arrow.centerYAnchor.constraint(equalTo: badge.centerYAnchor),
+            label.trailingAnchor.constraint(equalTo: compact ? trailingAnchor : arrow.leadingAnchor, constant: -12),
+            detailLabel.leadingAnchor.constraint(equalTo: label.leadingAnchor),
+            detailLabel.trailingAnchor.constraint(equalTo: label.trailingAnchor),
+            detailLabel.topAnchor.constraint(equalTo: label.bottomAnchor, constant: 4)
+        ])
+        if compact {
+            NSLayoutConstraint.activate([
+                badge.topAnchor.constraint(equalTo: topAnchor, constant: 14),
+                label.leadingAnchor.constraint(equalTo: badge.leadingAnchor),
+                label.topAnchor.constraint(equalTo: badge.bottomAnchor, constant: 12)
+            ])
+        } else {
+            label.font = .systemFont(ofSize: 16, weight: .semibold)
+            NSLayoutConstraint.activate([
+                badge.centerYAnchor.constraint(equalTo: centerYAnchor),
+                label.leadingAnchor.constraint(equalTo: badge.trailingAnchor, constant: 12),
+                label.bottomAnchor.constraint(equalTo: centerYAnchor)
+            ])
+        }
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func setDetail(_ detail: String) {
+        detailLabel.stringValue = detail
+        toolTip = detail
+        setAccessibilityHelp(detail)
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { super.hitTest(point) == nil ? nil : self }
+    override var acceptsFirstResponder: Bool { isEnabled }
+    override func accessibilityPerformPress() -> Bool {
+        guard isEnabled else { return false }
+        onActivate?()
+        return true
+    }
+    override func keyDown(with event: NSEvent) {
+        if [36, 49, 76].contains(event.keyCode) { _ = accessibilityPerformPress() }
+        else { super.keyDown(with: event) }
+    }
+    override func mouseDown(with event: NSEvent) { pressed = isEnabled }
+    override func mouseUp(with event: NSEvent) {
+        defer { pressed = false }
+        if pressed && bounds.contains(convert(event.locationInWindow, from: nil)) {
+            _ = accessibilityPerformPress()
+        }
+    }
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: .zero, options: [.activeInKeyWindow, .inVisibleRect, .mouseEnteredAndExited], owner: self)
+        addTrackingArea(area)
+        tracking = area
+    }
+    override func mouseEntered(with event: NSEvent) { hovered = true }
+    override func mouseExited(with event: NSEvent) { hovered = false }
+    override func draw(_ dirtyRect: NSRect) {
+        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 16, yRadius: 16)
+        let palette = MacAssistantUI.Color.self
+        (pressed ? palette.sidebarSelected : hovered ? palette.cardHover : palette.card).setFill()
+        path.fill()
+        (hovered ? palette.blue.withAlphaComponent(0.55) : palette.separator).setStroke()
+        path.stroke()
+    }
+    override var focusRingMaskBounds: NSRect { bounds }
+    override func drawFocusRingMask() {
+        NSBezierPath(roundedRect: bounds, xRadius: 16, yRadius: 16).fill()
     }
 }

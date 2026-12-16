@@ -18,7 +18,7 @@ final class HotKeyRecorderView: NSView {
     private var isRecording = false {
         didSet {
             label.stringValue = isRecording ? "输入快捷键..." : hotKey.displayText
-            layer?.borderColor = (isRecording ? NSColor.systemBlue : NSColor.separatorColor).cgColor
+            resolveColors()
         }
     }
 
@@ -50,6 +50,11 @@ final class HotKeyRecorderView: NSView {
 
     override func keyDown(with event: NSEvent) {
         guard isRecorderEnabled else { return }
+        guard isRecording else {
+            if [36, 49, 76].contains(event.keyCode) { isRecording = true }
+            else { super.keyDown(with: event) }
+            return
+        }
         if event.keyCode == 53 {
             isRecording = false
             return
@@ -73,12 +78,28 @@ final class HotKeyRecorderView: NSView {
         onChange?(hotKey)
     }
 
+    override func resignFirstResponder() -> Bool {
+        isRecording = false
+        return true
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        resolveColors()
+    }
+
+    private func resolveColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = MacAssistantUI.Color.field.cgColor
+            layer?.borderColor = (isRecording ? NSColor.controlAccentColor : MacAssistantUI.Color.hairline).cgColor
+        }
+    }
+
     private func buildUI() {
         wantsLayer = true
-        layer?.cornerRadius = 7
+        layer?.cornerRadius = 14
         layer?.borderWidth = 1
-        layer?.borderColor = NSColor.separatorColor.cgColor
-        layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
+        resolveColors()
         translatesAutoresizingMaskIntoConstraints = false
         widthAnchor.constraint(equalToConstant: 180).isActive = true
         heightAnchor.constraint(equalToConstant: 30).isActive = true

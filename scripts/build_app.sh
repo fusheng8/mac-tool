@@ -14,6 +14,12 @@ EXTENSION_CONTENTS_DIR="$EXTENSION_DIR/Contents"
 EXTENSION_MACOS_DIR="$EXTENSION_CONTENTS_DIR/MacOS"
 ALLOW_ADHOC="${ALLOW_ADHOC:-0}"
 SWIFT_PACKAGE_ARGS=()
+# Swift Build in CLT 27 drops SDKROOT at link time. That can stamp the
+# deployment target (13.0) as the SDK and opt the app out of modern AppKit.
+export SDKROOT="${SDKROOT:-$(xcrun --sdk macosx --show-sdk-path)}"
+if [[ "$SDKROOT" == */CommandLineTools/SDKs/* ]] && swift build --help | grep 'default: swiftbuild' >/dev/null; then
+    SWIFT_PACKAGE_ARGS+=(--build-system native)
+fi
 if [[ "${DISABLE_SWIFTPM_SANDBOX:-0}" == "1" ]]; then
     SWIFT_PACKAGE_ARGS+=(--disable-sandbox)
 fi
@@ -56,7 +62,7 @@ if [[ -z "$SPARKLE_FRAMEWORK_SOURCE" ]]; then
     echo "未找到 Sparkle.framework，请先确认 SwiftPM 已解析 Sparkle 依赖。" >&2
     exit 1
 fi
-MAC_TOOL_RESOURCE_BUNDLE="$(find "$ROOT_DIR/.build/arm64-apple-macosx/release" "$ROOT_DIR/.build/release" -maxdepth 1 -name "mac-tool_MacToolApp.bundle" -type d -print -quit 2>/dev/null || true)"
+MAC_TOOL_RESOURCE_BUNDLE="$(find "$BIN_DIR" -maxdepth 1 -name "mac-tool_MacToolApp.bundle" -type d -print -quit 2>/dev/null || true)"
 
 rm -rf "$APP_DIR"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR" "$FRAMEWORKS_DIR" "$HELPERS_DIR" "$EXTENSION_MACOS_DIR"

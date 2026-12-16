@@ -38,7 +38,7 @@ final class ApplicationUninstallerView: NSView {
     private var selectedApplicationIDs: Set<String> = []
     private var plansByApplicationID: [String: ApplicationUninstallPlan] = [:]
     private var rowViewsByID: [String: ApplicationUninstallRowView] = [:]
-    private var filter: Filter = .all
+    private var filter: Filter = .removable
     private var isLoading = false
     private var isPreviewing = false
     private var isExecuting = false
@@ -86,6 +86,10 @@ final class ApplicationUninstallerView: NSView {
         refreshApplications()
     }
 
+    func focusSearch() {
+        if searchField.isEnabled { searchField.focusForEditing(selectAll: true) }
+    }
+
     private func buildUI() {
         let root = NSStackView()
         root.orientation = .vertical
@@ -101,83 +105,54 @@ final class ApplicationUninstallerView: NSView {
             root.bottomAnchor.constraint(equalTo: bottomAnchor)
         ])
 
-        let headerView = header()
         let toolbarView = toolbar()
         let listView = listContainer()
         let summaryView = summaryPanel()
-        root.addArrangedSubview(headerView)
         root.addArrangedSubview(toolbarView)
         root.addArrangedSubview(listView)
         root.addArrangedSubview(summaryView)
 
         NSLayoutConstraint.activate([
-            headerView.widthAnchor.constraint(equalTo: root.widthAnchor),
             toolbarView.widthAnchor.constraint(equalTo: root.widthAnchor),
             listView.widthAnchor.constraint(equalTo: root.widthAnchor),
             summaryView.widthAnchor.constraint(equalTo: root.widthAnchor)
         ])
     }
 
-    private func header() -> NSView {
-        let header = NSView()
-        header.translatesAutoresizingMaskIntoConstraints = false
-        header.heightAnchor.constraint(equalToConstant: 42).isActive = true
-
-        let title = MacAssistantUI.title("应用卸载", size: 20, weight: .bold)
+    private(set) lazy var pageActions: NSView = {
+        statusLabel.lineBreakMode = .byTruncatingTail
+        statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         statusLabel.font = .systemFont(ofSize: 12)
         statusLabel.textColor = .secondaryLabelColor
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
-
-        let titleStack = NSStackView(views: [title, statusLabel])
-        titleStack.orientation = .horizontal
-        titleStack.alignment = .firstBaseline
-        titleStack.spacing = 10
-        titleStack.translatesAutoresizingMaskIntoConstraints = false
 
         searchField.placeholder = "搜索应用、Bundle ID、路径"
         searchField.onChange = { [weak self] _ in
             guard let self, !self.isBusy else { return }
             self.applyFilter()
         }
-        searchField.widthAnchor.constraint(equalToConstant: 310).isActive = true
+        searchField.widthAnchor.constraint(equalToConstant: 264).isActive = true
 
         refreshButton.target = self
         refreshButton.action = #selector(refreshAction)
         refreshButton.toolTip = "刷新应用列表"
-        refreshButton.tintColor = MacAssistantUI.Color.blue
-
-        header.addSubview(titleStack)
-        header.addSubview(searchField)
-        header.addSubview(refreshButton)
-
-        NSLayoutConstraint.activate([
-            titleStack.leadingAnchor.constraint(equalTo: header.leadingAnchor),
-            titleStack.centerYAnchor.constraint(equalTo: header.centerYAnchor),
-            titleStack.trailingAnchor.constraint(lessThanOrEqualTo: searchField.leadingAnchor, constant: -16),
-
-            refreshButton.trailingAnchor.constraint(equalTo: header.trailingAnchor),
-            refreshButton.centerYAnchor.constraint(equalTo: header.centerYAnchor),
-
-            searchField.trailingAnchor.constraint(equalTo: refreshButton.leadingAnchor, constant: -8),
-            searchField.centerYAnchor.constraint(equalTo: header.centerYAnchor)
-        ])
-
-        statusLabel.stringValue = "尚未扫描"
-        return header
-    }
+        refreshButton.style = .subtle
+        refreshButton.tintColor = .labelColor
+        searchField.setAccessibilityLabel(searchField.placeholder)
+        statusLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 184).isActive = true
+        let actions = NSStackView(views: [statusLabel, searchField, MacGlassSurface(refreshButton, placement: .action)])
+        actions.spacing = 10
+        actions.alignment = .centerY
+        return actions
+    }()
 
     private func toolbar() -> NSView {
-        let toolbar = LayerBackedView(
-            backgroundColor: NSColor.white.withAlphaComponent(0.48),
-            cornerRadius: 9,
-            borderColor: MacAssistantUI.Color.hairline,
-            borderWidth: 1
-        )
-        toolbar.heightAnchor.constraint(equalToConstant: 46).isActive = true
+        let toolbar = LayerBackedView()
+        toolbar.heightAnchor.constraint(equalToConstant: 34).isActive = true
 
         let label = smallLabel("范围")
         filterSelect.items = Filter.allCases.map(\.title)
-        filterSelect.selectedIndex = 0
+        filterSelect.selectedIndex = filter.rawValue
         filterSelect.target = self
         filterSelect.action = #selector(filterChanged)
         filterSelect.widthAnchor.constraint(equalToConstant: 112).isActive = true
@@ -197,7 +172,7 @@ final class ApplicationUninstallerView: NSView {
         toolbar.addSubview(stack)
 
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: toolbar.leadingAnchor, constant: 12),
+            stack.leadingAnchor.constraint(equalTo: toolbar.leadingAnchor, constant: 2),
             stack.trailingAnchor.constraint(lessThanOrEqualTo: toolbar.trailingAnchor, constant: -12),
             stack.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor)
         ])
@@ -207,11 +182,10 @@ final class ApplicationUninstallerView: NSView {
     private func listContainer() -> NSView {
         let container = LayerBackedView(
             backgroundColor: MacAssistantUI.Color.card,
-            cornerRadius: 8,
+            cornerRadius: 14,
             borderColor: MacAssistantUI.Color.hairline,
             borderWidth: 1
         )
-        container.heightAnchor.constraint(equalToConstant: 420).isActive = true
 
         let header = ApplicationUninstallListHeaderView()
         container.addSubview(header)
@@ -279,8 +253,8 @@ final class ApplicationUninstallerView: NSView {
 
     private func summaryPanel() -> NSView {
         let panel = LayerBackedView(
-            backgroundColor: NSColor.white.withAlphaComponent(0.54),
-            cornerRadius: 8,
+            backgroundColor: MacAssistantUI.Color.card,
+            cornerRadius: 14,
             borderColor: MacAssistantUI.Color.hairline,
             borderWidth: 1
         )
@@ -363,7 +337,7 @@ final class ApplicationUninstallerView: NSView {
         workQueue.async { [weak self] in
             guard let self else { return }
             let apps = self.uninstaller.scanApplications()
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [self] in
                 self.isLoading = false
                 self.refreshButton.spinOnce { [weak self] in
                     self?.updateActions()
@@ -437,7 +411,8 @@ final class ApplicationUninstallerView: NSView {
         if applications.isEmpty { return "未发现应用" }
         let removableCount = applications.filter(\.canUninstall).count
         let protectedCount = applications.count - removableCount
-        return "\(applications.count) 个应用，\(removableCount) 个可卸载，\(protectedCount) 个受保护"
+        statusLabel.toolTip = "共 \(applications.count) 个应用，\(removableCount) 个可卸载，\(protectedCount) 个受保护"
+        return "显示 \(filteredApplications.count) / \(applications.count) 个"
     }
 
     private func updateSummary() {
@@ -446,7 +421,9 @@ final class ApplicationUninstallerView: NSView {
             summaryLabel.stringValue = "未选择应用"
         } else {
             let totalSize = selectedApps.reduce(Int64(0)) { $0 + $1.sizeBytes }
-            summaryLabel.stringValue = "已选择 \(selectedApps.count) 个应用，应用本体约 \(ByteCountFormatter.macToolString(from: totalSize))"
+            let hidden = selectedApplicationIDs.subtracting(filteredApplications.map(\.id)).count
+            let scope = hidden > 0 ? "（含筛选外 \(hidden) 个）" : ""
+            summaryLabel.stringValue = "已选 \(selectedApps.count) 个应用\(scope) · \(ByteCountFormatter.macToolString(from: totalSize))"
         }
         updateActions()
     }
@@ -454,12 +431,12 @@ final class ApplicationUninstallerView: NSView {
     private func updateActions() {
         let hasSelection = !selectedApplicationIDs.isEmpty
         let canInteract = !isBusy
-        searchField.isEnabled = canInteract
+        searchField.isEnabled = !isPreviewing && !isExecuting
         filterSelect.isEnabled = canInteract
         refreshButton.isEnabled = canInteract
         previewButton.isEnabled = hasSelection && canInteract
         clearButton.isEnabled = hasSelection && canInteract
-        selectAllButton.isEnabled = applications.contains(where: \.canUninstall) && canInteract
+        selectAllButton.isEnabled = filteredApplications.contains(where: \.canUninstall) && canInteract
         historyButton.isEnabled = canInteract
         cancelBatchButton.isHidden = !isExecuting
         cancelBatchButton.isEnabled = isExecuting && !isCancellationRequested()
@@ -865,10 +842,10 @@ private final class ApplicationUninstallRowView: NSControl {
         if selectedBackground {
             MacAssistantUI.Color.blue.withAlphaComponent(isEnabled ? 0.08 : 0.035).setFill()
         } else {
-            NSColor.white.withAlphaComponent(isEnabled ? 0.38 : 0.18).setFill()
+            MacAssistantUI.Color.field.withAlphaComponent(isEnabled ? 0.38 : 0.18).setFill()
         }
         path.fill()
-        MacAssistantUI.Color.hairline.withAlphaComponent(isEnabled ? (selectedBackground ? 1 : 0.55) : 0.32).setStroke()
+        MacAssistantUI.Color.hairline.setStroke()
         path.lineWidth = 1
         path.stroke()
     }
@@ -994,7 +971,7 @@ private final class ApplicationUninstallRowView: NSControl {
     }
 }
 
-private final class ApplicationUninstallPlanWindowController: NSWindowController, NSWindowDelegate {
+final class ApplicationUninstallPlanWindowController: NSWindowController, NSWindowDelegate {
     private let plans: [ApplicationUninstallPlan]
     private let onDryRun: ([ApplicationUninstallPlan]) -> Void
     private let onConfirm: ([ApplicationUninstallPlan], NSWindow) -> Void
@@ -1039,7 +1016,7 @@ private final class ApplicationUninstallPlanWindowController: NSWindowController
     private func buildUI() {
         guard let contentView = window?.contentView else { return }
         contentView.wantsLayer = true
-        contentView.layer?.backgroundColor = MacAssistantUI.Color.window.cgColor
+        window?.backgroundColor = MacAssistantUI.Color.window
 
         let title = MacAssistantUI.title("卸载预览", size: 20, weight: .bold)
         let subtitleText = hasCommandItems
@@ -1086,7 +1063,7 @@ private final class ApplicationUninstallPlanWindowController: NSWindowController
         cancelButton.action = #selector(cancel)
         dryRunButton.target = self
         dryRunButton.action = #selector(dryRun)
-        let buttonStack = NSStackView(views: [cancelButton, dryRunButton, confirmButton])
+        let buttonStack = NSStackView(views: [cancelButton.glassAction(), dryRunButton.glassAction(), confirmButton.glassAction()])
         buttonStack.orientation = .horizontal
         buttonStack.alignment = .centerY
         buttonStack.spacing = 8
@@ -1099,7 +1076,7 @@ private final class ApplicationUninstallPlanWindowController: NSWindowController
         NSLayoutConstraint.activate([
             headerStack.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 24),
             headerStack.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -24),
-            headerStack.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 24),
+            headerStack.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 40),
 
             scrollView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 20),
             scrollView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -20),
@@ -1125,7 +1102,7 @@ private final class ApplicationUninstallPlanWindowController: NSWindowController
     private func planSection(_ plan: ApplicationUninstallPlan) -> NSView {
         let box = LayerBackedView(
             backgroundColor: MacAssistantUI.Color.card,
-            cornerRadius: 8,
+            cornerRadius: 14,
             borderColor: MacAssistantUI.Color.hairline,
             borderWidth: 1
         )
@@ -1240,7 +1217,7 @@ private final class ApplicationUninstallPlanWindowController: NSWindowController
     }
 }
 
-private final class ApplicationUninstallHistoryWindowController: NSWindowController {
+final class ApplicationUninstallHistoryWindowController: NSWindowController {
     private let entries: [ApplicationUninstallAuditEntry]
     private let closeButton = MacTextButton(title: "关闭", symbolName: "xmark", role: .neutral)
 
@@ -1267,7 +1244,7 @@ private final class ApplicationUninstallHistoryWindowController: NSWindowControl
     private func buildUI() {
         guard let contentView = window?.contentView else { return }
         contentView.wantsLayer = true
-        contentView.layer?.backgroundColor = MacAssistantUI.Color.window.cgColor
+        window?.backgroundColor = MacAssistantUI.Color.window
 
         let title = MacAssistantUI.title("卸载历史", size: 20, weight: .bold)
         let subtitle = MacAssistantUI.caption(entries.isEmpty ? "暂无卸载审计记录。" : "最近 \(entries.count) 条审计记录，包含 dry-run、跳过、失败和已移动状态。")
@@ -1306,17 +1283,18 @@ private final class ApplicationUninstallHistoryWindowController: NSWindowControl
 
         contentView.addSubview(headerStack)
         contentView.addSubview(scrollView)
-        contentView.addSubview(closeButton)
+        let closeAction = closeButton.glassAction()
+        contentView.addSubview(closeAction)
 
         NSLayoutConstraint.activate([
             headerStack.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 24),
             headerStack.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -24),
-            headerStack.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 24),
+            headerStack.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 40),
 
             scrollView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 20),
             scrollView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -20),
             scrollView.topAnchor.constraint(equalTo: headerStack.bottomAnchor, constant: 16),
-            scrollView.bottomAnchor.constraint(equalTo: closeButton.topAnchor, constant: -16),
+            scrollView.bottomAnchor.constraint(equalTo: closeAction.topAnchor, constant: -16),
 
             document.leadingAnchor.constraint(equalTo: scrollView.contentView.leadingAnchor),
             document.trailingAnchor.constraint(equalTo: scrollView.contentView.trailingAnchor),
@@ -1329,8 +1307,8 @@ private final class ApplicationUninstallHistoryWindowController: NSWindowControl
             list.topAnchor.constraint(equalTo: document.topAnchor),
             list.bottomAnchor.constraint(lessThanOrEqualTo: document.bottomAnchor),
 
-            closeButton.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -24),
-            closeButton.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -20)
+            closeAction.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -24),
+            closeAction.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -20)
         ])
     }
 

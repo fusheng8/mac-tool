@@ -83,12 +83,12 @@ final class OnboardingWindowController: NSWindowController {
     }
 
     private func buildUI() {
-        guard let content = window?.contentView else { return }
-        content.wantsLayer = true
-        content.layer?.backgroundColor = MacAssistantUI.Color.window.cgColor
+        guard let window else { return }
+        let content = NSView()
+        MacGlassSurface.installPanel(in: window, content: content, radius: 20)
 
         iconView.translatesAutoresizingMaskIntoConstraints = false
-        iconView.contentTintColor = MacAssistantUI.Color.blue
+        iconView.contentTintColor = .controlAccentColor
 
         titleLabel.font = .systemFont(ofSize: 25, weight: .bold)
         titleLabel.alignment = .center
@@ -117,7 +117,7 @@ final class OnboardingWindowController: NSWindowController {
         optionRow.spacing = 16
         optionRow.edgeInsets = NSEdgeInsets(top: 10, left: 14, bottom: 10, right: 14)
         optionRow.wantsLayer = true
-        optionRow.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.6).cgColor
+        optionRow.layer?.backgroundColor = NSColor.systemGray.withAlphaComponent(0.1).cgColor
         optionRow.layer?.cornerRadius = 10
         optionRow.translatesAutoresizingMaskIntoConstraints = false
         optionRow.identifier = NSUserInterfaceItemIdentifier("onboarding-option")

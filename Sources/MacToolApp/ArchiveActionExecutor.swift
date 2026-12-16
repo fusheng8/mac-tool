@@ -133,6 +133,7 @@ final class ArchiveActionExecutor {
         }
 
         report(1, 1, "压缩为 \(options.format.title)：\(urls.count == 1 ? urls[0].lastPathComponent : "\(urls.count) 项")")
+        try cancellation?.checkCancellation()
         let context = try compressionContext(urls: urls, options: options)
         defer { context.cleanup() }
         try engine.create(ArchiveCreationRequest(
@@ -163,12 +164,11 @@ final class ArchiveActionExecutor {
         defer { try? fileManager.removeItem(at: stage) }
         try removeMacMetadata(in: stage)
 
-        let materialFiles = try materializedFiles(in: stage)
-        guard !materialFiles.isEmpty else { throw ArchiveEngineError.noExtractedContent }
         let children = try fileManager.contentsOfDirectory(at: stage, includingPropertiesForKeys: [.isDirectoryKey])
             .filter { !isMacMetadata($0) }
 
-        if materialFiles.count == 1, let file = materialFiles.first {
+        guard !children.isEmpty else { throw ArchiveEngineError.noExtractedContent }
+        if let file = try singleLeaf(in: stage) {
             let destination = uniqueURL(
                 in: archiveURL.deletingLastPathComponent(),
                 preferredName: file.lastPathComponent,
@@ -214,6 +214,7 @@ final class ArchiveActionExecutor {
                 paths: nil,
                 password: password(for: archiveURL)
             ), cancellation: cancellation, progress: engineProgress(message: "正在解压"))
+            try cancellation?.checkCancellation()
             return stage
         } catch {
             try? fileManager.removeItem(at: stage)
@@ -258,8 +259,16 @@ final class ArchiveActionExecutor {
             .appendingPathComponent("MacAssistantCompression-\(UUID().uuidString)", isDirectory: true)
         let folderName = archiveBaseName(URL(fileURLWithPath: archiveFileName))
         let folder = tempRoot.appendingPathComponent(folderName, isDirectory: true)
-        try fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
-        for url in urls { try fileManager.copyItem(at: url, to: folder.appendingPathComponent(url.lastPathComponent)) }
+        do {
+            try fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
+            for url in urls {
+                try cancellation?.checkCancellation()
+                try fileManager.copyItem(at: url, to: folder.appendingPathComponent(url.lastPathComponent))
+            }
+        } catch {
+            try? fileManager.removeItem(at: tempRoot)
+            throw error
+        }
         return (tempRoot, [folderName], destination, { try? self.fileManager.removeItem(at: tempRoot) })
     }
 
@@ -289,18 +298,16 @@ final class ArchiveActionExecutor {
         }
     }
 
-    private func materializedFiles(in root: URL) throws -> [URL] {
-        guard let enumerator = fileManager.enumerator(
-            at: root,
-            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
-            options: [.skipsHiddenFiles]
-        ) else { return [] }
-        var result: [URL] = []
-        for case let url as URL in enumerator where !isMacMetadata(url) {
-            let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-            if values.isRegularFile == true || values.isSymbolicLink == true { result.append(url) }
+    // Flatten only an unbranched chain. Dotfiles and empty siblings are content too.
+    private func singleLeaf(in root: URL) throws -> URL? {
+        var directory = root
+        while true {
+            let entries = try fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            guard entries.count == 1, let child = entries.first else { return nil }
+            let values = try child.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            if values.isSymbolicLink == true || values.isDirectory != true { return child }
+            directory = child
         }
-        return result
     }
 
     private func removeMacMetadata(in root: URL) throws {
@@ -381,6 +388,7 @@ final class ArchiveActionExecutor {
     private func deleteArchiveSources(_ urls: [URL]) throws {
         for (index, url) in urls.enumerated() {
             report(index + 1, urls.count, "删除压缩包：\(url.lastPathComponent)")
+            try cancellation?.checkCancellation()
             try fileManager.trashItem(at: url, resultingItemURL: nil)
         }
     }

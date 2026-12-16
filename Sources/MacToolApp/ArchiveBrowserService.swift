@@ -58,6 +58,7 @@ final class ArchiveBrowserService {
     }
 
     var title: String { archiveURL.lastPathComponent }
+    var formatTitle: String { format.title }
     var supportsPassword: Bool { format == .zip || format == .sevenZip || format == .rar }
     var canAddItems: Bool {
         format == .zip || format == .tar || format == .sevenZip || (format == .rar && ArchiveToolLocator().rarWriterURL() != nil)
@@ -123,6 +124,14 @@ final class ArchiveBrowserService {
     }
 
     func extractForPreview(entry: ArchiveBrowserEntry, password: String?) throws -> URL {
+        try extractForPreview(entry: entry, password: password, keepFile: true) { $0 }
+    }
+
+    func withPreviewFile<T>(entry: ArchiveBrowserEntry, password: String?, read: (URL) throws -> T) throws -> T {
+        try extractForPreview(entry: entry, password: password, keepFile: false, read: read)
+    }
+
+    private func extractForPreview<T>(entry: ArchiveBrowserEntry, password: String?, keepFile: Bool, read: (URL) throws -> T) throws -> T {
         guard !entry.isDirectory else { throw ArchiveBrowserError.previewUnavailable }
         let tempRoot = fileManager.temporaryDirectory
             .appendingPathComponent("MacAssistantArchivePreview", isDirectory: true)
@@ -135,9 +144,10 @@ final class ArchiveBrowserService {
                 paths: [entry.rawPath ?? entry.path],
                 password: password
             ))
+            defer { if !keepFile { try? fileManager.removeItem(at: tempRoot) } }
             let direct = tempRoot.appendingPathComponent(entry.path)
-            if fileManager.fileExists(atPath: direct.path) { return direct }
-            if let first = try materializedFiles(in: tempRoot).first { return first }
+            if fileManager.fileExists(atPath: direct.path) { return try read(direct) }
+            if let first = try materializedFiles(in: tempRoot).first { return try read(first) }
             throw ArchiveBrowserError.previewUnavailable
         } catch {
             try? fileManager.removeItem(at: tempRoot)

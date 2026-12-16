@@ -1,4 +1,5 @@
 import CoreFoundation
+import Darwin
 import Foundation
 import MacToolCore
 
@@ -87,6 +88,9 @@ final class ArchiveCancellationToken: @unchecked Sendable {
 
     var isCancelled: Bool { lock.withLock { cancelled } }
     func cancel() { lock.withLock { cancelled = true } }
+    func checkCancellation() throws {
+        if isCancelled { throw ArchiveEngineError.cancelled }
+    }
 }
 
 final class ArchiveCommandRunner {
@@ -128,6 +132,7 @@ final class ArchiveCommandRunner {
         cancellation: ArchiveCancellationToken? = nil,
         progressHandler: ((Double) -> Void)? = nil
     ) throws -> Result {
+        try cancellation?.checkCancellation()
         guard FileManager.default.isExecutableFile(atPath: executableURL.path) else {
             throw ArchiveEngineError.bundledToolMissing
         }
@@ -146,35 +151,40 @@ final class ArchiveCommandRunner {
         process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
 
-        let stdout = Accumulator(limit: outputLimit)
-        let stderr = Accumulator(limit: outputLimit)
-        let readers = DispatchGroup()
-        drain(stdoutPipe.fileHandleForReading, into: stdout, group: readers, progressHandler: progressHandler)
-        drain(stderrPipe.fileHandleForReading, into: stderr, group: readers, progressHandler: progressHandler)
-
         do {
             try launchProcessSafely(process, executableURL: executableURL)
         } catch {
             throw ArchiveEngineError.commandFailed(error.localizedDescription)
         }
 
-        let deadline = Date().addingTimeInterval(timeout)
+        let stdout = Accumulator(limit: outputLimit)
+        let stderr = Accumulator(limit: outputLimit)
+        let readers = DispatchGroup()
+        let stopReading = ArchiveCancellationToken()
+        defer { stopReading.cancel() }
+        drain(stdoutPipe.fileHandleForReading, into: stdout, group: readers, stop: stopReading, progressHandler: progressHandler)
+        drain(stderrPipe.fileHandleForReading, into: stderr, group: readers, stop: stopReading, progressHandler: progressHandler)
+
+        let deadline = ProcessInfo.processInfo.systemUptime + timeout
         while process.isRunning {
-            if cancellation?.isCancelled == true {
+            let cancelled = cancellation?.isCancelled == true
+            if cancelled || ProcessInfo.processInfo.systemUptime >= deadline {
                 process.terminate()
-                process.waitUntilExit()
-                readers.wait()
-                throw ArchiveEngineError.cancelled
-            }
-            if Date() >= deadline {
-                process.terminate()
-                process.waitUntilExit()
-                readers.wait()
-                throw ArchiveEngineError.timedOut
+                let grace = ProcessInfo.processInfo.systemUptime + 0.3
+                while process.isRunning && ProcessInfo.processInfo.systemUptime < grace {
+                    Thread.sleep(forTimeInterval: 0.01)
+                }
+                if process.isRunning { Darwin.kill(process.processIdentifier, SIGKILL) }
+                _ = readers.wait(timeout: .now() + 1)
+                throw cancelled ? ArchiveEngineError.cancelled : ArchiveEngineError.timedOut
             }
             Thread.sleep(forTimeInterval: 0.03)
         }
-        readers.wait()
+        // A child process may inherit the output pipes after the tool exits.
+        guard readers.wait(timeout: .now() + 2) == .success else {
+            throw ArchiveEngineError.timedOut
+        }
+        try cancellation?.checkCancellation()
 
         let out = stdout.snapshot()
         let err = stderr.snapshot()
@@ -186,12 +196,18 @@ final class ArchiveCommandRunner {
         _ handle: FileHandle,
         into accumulator: Accumulator,
         group: DispatchGroup,
+        stop: ArchiveCancellationToken,
         progressHandler: ((Double) -> Void)?
     ) {
         group.enter()
         DispatchQueue.global(qos: .utility).async {
             defer { group.leave() }
-            while true {
+            // Stop even if a descendant keeps its inherited write end open.
+            var descriptor = pollfd(fd: handle.fileDescriptor, events: Int16(POLLIN), revents: 0)
+            while !stop.isCancelled {
+                let ready = Darwin.poll(&descriptor, 1, 150)
+                if ready == 0 || (ready < 0 && errno == EINTR) { continue }
+                guard ready > 0, descriptor.revents & Int16(POLLNVAL) == 0 else { return }
                 let data = handle.availableData
                 guard !data.isEmpty else { return }
                 accumulator.append(data)
@@ -307,10 +323,25 @@ final class ArchiveEngine {
         cancellation: ArchiveCancellationToken? = nil,
         progress: ((Double) -> Void)? = nil
     ) throws {
+        try cancellation?.checkCancellation()
+        if request.paths?.isEmpty == true { return }
         let format = try detectedFormat(for: request.archiveURL)
         let listed = try list(request.archiveURL, password: request.password)
-        let selected = request.paths.map(Set.init)
-        let selectedEntries = selected == nil ? listed : listed.filter { selected!.contains($0.rawPath) }
+        let selectedEntries: [ArchiveEntry]
+        if let paths = request.paths {
+            let selected = Set(paths)
+            selectedEntries = listed.filter { entry in
+                if selected.contains(entry.rawPath) { return true }
+                var parent = (entry.rawPath as NSString).deletingLastPathComponent
+                while !parent.isEmpty && parent != "/" {
+                    if selected.contains(parent) || selected.contains(parent + "/") { return true }
+                    parent = (parent as NSString).deletingLastPathComponent
+                }
+                return false
+            }
+        } else {
+            selectedEntries = listed
+        }
         try validateEntryPaths(selectedEntries)
         try validateDiskSpace(for: selectedEntries, at: request.destinationURL)
         try fileManager.createDirectory(at: request.destinationURL, withIntermediateDirectories: true)
@@ -318,8 +349,8 @@ final class ArchiveEngine {
         let deferred = listed.filter { $0.linkTarget?.split(separator: "/").contains("..") == true }
         try withPreparedArchive(request.archiveURL, format: format) { preparedURL in
             var arguments = ["x", "-y", "-aoa", "-bsp1", "-sccUTF-8", "-o\(request.destinationURL.path)"]
+            if request.paths != nil || !deferred.isEmpty { arguments.append("-spd") }
             if !deferred.isEmpty {
-                arguments.append("-spd")
                 arguments += deferred.map { "-x!" + $0.rawPath }
             }
             appendReadPassword(request.password, to: &arguments)
@@ -370,12 +401,17 @@ final class ArchiveEngine {
             return
         }
 
+        guard !request.sourceNames.isEmpty else { throw ArchiveEngineError.noExtractedContent }
         var arguments = ["a", "-y", "-bsp1", "-sccUTF-8", typeSwitch(for: request.format)]
+        let literal = request.sourceNames.contains { $0.contains("*") || $0.contains("?") }
+        if literal { arguments.append("-spd") }
         if request.format.supportsCompressionLevel {
             arguments.append("-mx=\(min(9, max(0, request.compressionLevel)))")
         }
         appendWritePassword(request.password, to: &arguments)
-        arguments += metadataExclusions(enabled: request.stripMacMetadata)
+        if request.stripMacMetadata {
+            arguments += try metadataExclusions(for: request, literal: literal, cancellation: cancellation)
+        }
         arguments.append(request.destinationURL.path)
         arguments.append("--")
         arguments += request.sourceNames
@@ -404,7 +440,7 @@ final class ArchiveEngine {
             return
         }
         try validatePasswordCharacters(password)
-        var arguments = ["a", "-y", "-sccUTF-8"]
+        var arguments = ["a", "-y", "-spd", "-sccUTF-8"]
         appendWritePassword(password, to: &arguments)
         arguments.append(archiveURL.path)
         arguments.append("--")
@@ -413,6 +449,7 @@ final class ArchiveEngine {
     }
 
     func delete(paths: [String], from archiveURL: URL, password: String?) throws {
+        guard !paths.isEmpty else { return }
         let format = try detectedFormat(for: archiveURL)
         guard format == .zip || format == .sevenZip || format == .rar else {
             throw ArchiveEngineError.unsupportedMutation("该格式不支持直接删除内容，请解压后重新压缩。")
@@ -429,7 +466,7 @@ final class ArchiveEngine {
             return
         }
         try validatePasswordCharacters(password)
-        var arguments = ["d", "-y", "-sccUTF-8"]
+        var arguments = ["d", "-y", "-spd", "-sccUTF-8"]
         appendWritePassword(password, to: &arguments)
         arguments.append(archiveURL.path)
         arguments.append("--")
@@ -687,7 +724,7 @@ final class ArchiveEngine {
         case .tarXz: filterType = "-txz"
         default: fatalError("Unexpected compressed tar format")
         }
-        let arguments = ["a", "-y", "-bsp1", "-sccUTF-8", filterType, "-mx=\(min(9, max(0, request.compressionLevel)))", request.destinationURL.path, tarURL.path]
+        let arguments = ["a", "-y", "-spd", "-bsp1", "-sccUTF-8", filterType, "-mx=\(min(9, max(0, request.compressionLevel)))", request.destinationURL.path, tarURL.path]
         try validate(runSevenZip(arguments, cancellation: cancellation, progress: { progress?(0.65 + $0 * 0.35) }))
     }
 
@@ -715,9 +752,33 @@ final class ArchiveEngine {
         }
     }
 
-    private func metadataExclusions(enabled: Bool) -> [String] {
-        guard enabled else { return [] }
-        return ["-xr!.DS_Store", "-xr!__MACOSX", "-xr!._*"]
+    private func metadataExclusions(
+        for request: ArchiveCreationRequest, literal: Bool, cancellation: ArchiveCancellationToken?
+    ) throws -> [String] {
+        let fixed = ["-xr!.DS_Store", "-xr!__MACOSX"]
+        guard literal else { return fixed + ["-xr!._*"] }
+
+        // 7-Zip's -spd also disables wildcards in exclusions. Only in this
+        // uncommon case, collect the AppleDouble names for literal exclusion.
+        var names = Set(request.sourceNames.filter { $0.hasPrefix("._") })
+        var pending = request.sourceNames.map { request.sourceParent.appendingPathComponent($0) }
+        while let url = pending.popLast() {
+            try cancellation?.checkCancellation()
+            guard try url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true else { continue }
+            // Foundation suppresses AppleDouble files even without .skipsHiddenFiles.
+            guard let directory = opendir(url.path) else { throw CocoaError(.fileReadNoPermission) }
+            defer { closedir(directory) }
+            while let entry = readdir(directory) {
+                let length = Int(entry.pointee.d_namlen)
+                let name = withUnsafeBytes(of: &entry.pointee.d_name) { String(decoding: $0.prefix(length), as: UTF8.self) }
+                if name.hasPrefix("._") { names.insert(name); continue }
+                guard name != ".", name != "..", name != "__MACOSX" else { continue }
+                if entry.pointee.d_type == DT_DIR || entry.pointee.d_type == DT_UNKNOWN {
+                    pending.append(url.appendingPathComponent(name))
+                }
+            }
+        }
+        return fixed + names.sorted().map { "-xr!" + $0 }
     }
 
     private func archiveBaseName(_ url: URL) -> String {
