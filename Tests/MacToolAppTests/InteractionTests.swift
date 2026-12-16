@@ -174,17 +174,19 @@ final class InteractionTests: XCTestCase {
     }
 
     @MainActor
-    private func fixture(pasteboard: NSPasteboard = NSPasteboard.withUniqueName()) async throws -> (ProfileStore, ClipboardHistoryController) {
+    private func fixture(pasteboard: NSPasteboard = NSPasteboard.withUniqueName(), invalidLegacyFile: Bool = false) async throws -> (ProfileStore, ClipboardHistoryController) {
         _ = NSApplication.shared
         addTeardownBlock { pasteboard.releaseGlobally() }
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }
         let store = ProfileStore(configURL: root.appendingPathComponent("config.json"),
                                  stateURL: root.appendingPathComponent("state.json"), finderSyncConfigURL: nil)
+        let legacyURL = root.appendingPathComponent("legacy.json")
         let db = ClipboardHistoryStore(rootDirectory: root, databaseURL: root.appendingPathComponent("test.sqlite"),
             blobDirectory: root.appendingPathComponent("blobs"), thumbnailDirectory: root.appendingPathComponent("thumbnails"),
-            thumbnailCacheDirectory: root.appendingPathComponent("cache"), legacyHistoryURL: nil,
+            thumbnailCacheDirectory: root.appendingPathComponent("cache"), legacyHistoryURL: legacyURL,
             cryptoProvider: EphemeralClipboardCryptoProvider())
+        if invalidLegacyFile { try Data("[".utf8).write(to: legacyURL) }
         for (index, value) in ["整理本周的产品反馈", "https://example.org", "周五 14:00 设计评审", "open ./Package.swift", "macOS 开发笔记", "项目清单", "新建工作区", "更多文档"].enumerated() {
             var metadata = ClipboardContentMetadata.empty
             metadata.contentType = "文本"
@@ -201,6 +203,51 @@ final class InteractionTests: XCTestCase {
             clipboard.loadHistoryIfNeeded { continuation.resume() }
         }
         return (store, clipboard)
+    }
+
+    @MainActor
+    func testUnreadableLegacyFileDoesNotHideExistingHistory() async throws {
+        let (_, controller) = try await fixture(invalidLegacyFile: true)
+        XCTAssertEqual(controller.history.count, 8)
+        XCTAssertEqual(controller.history.filter(\.isFavorite).count, 1)
+    }
+
+    @MainActor
+    func testClipboardRecordingPauseAndSnapshotCounts() async throws {
+        let board = NSPasteboard.withUniqueName()
+        let (store, controller) = try await fixture(pasteboard: board)
+        try store.completeOnboarding(clipboardEnabled: true, displayAutomationApproved: false)
+        try store.updateConfig {
+            $0.clipboard.hotKeyEnabled = false
+            $0.clipboard.pollIntervalMilliseconds = 200
+        }
+        XCTAssertEqual(controller.unfavoritedCounts[.text], 7)
+        XCTAssertEqual(controller.searchHistory("", favoritesOnly: true).count, 1)
+        controller.start()
+        defer { controller.stop() }
+        board.clearContents()
+        XCTAssertTrue(board.setString("new snapshot", forType: .string))
+        for _ in 0..<60 where controller.history.count == 8 {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertEqual(controller.history.first?.plainText, "new snapshot")
+        XCTAssertEqual(controller.unfavoritedCounts[.text], 8)
+        try store.updateConfig { $0.clipboard.recordingPaused = true }
+        controller.updateConfiguration()
+        board.clearContents()
+        XCTAssertTrue(board.setString("paused", forType: .string))
+        try store.updateConfig { $0.clipboard.recordingPaused = false }
+        controller.updateConfiguration()
+        try await Task.sleep(for: .milliseconds(350))
+        XCTAssertTrue(controller.searchHistory("paused").isEmpty)
+        let size = await withCheckedContinuation { continuation in
+            controller.requestStorageSize { continuation.resume(returning: $0) }
+        }
+        XCTAssertGreaterThan(size, 0)
+        let cachedSize = await withCheckedContinuation { continuation in
+            controller.requestStorageSize { continuation.resume(returning: $0) }
+        }
+        XCTAssertEqual(cachedSize, size)
     }
 
     @MainActor
@@ -431,7 +478,7 @@ final class InteractionTests: XCTestCase {
 
     @MainActor
     func testPortExpansionAndFilter() async throws {
-        struct Runner: PortCommandRunning {
+        struct Runner: PortCommandRunning, @unchecked Sendable {
             func run(executableURL: URL, arguments: [String], timeout: TimeInterval, outputLimit: Int) throws -> PortCommandOutput {
                 let ports = arguments.contains("-iUDP") ? [9090] : [3000, 5432, 6379, 8080]
                 let proto = arguments.contains("-iUDP") ? "UDP" : "TCP"
@@ -474,7 +521,7 @@ final class InteractionTests: XCTestCase {
 
     @MainActor
     func testPortRefreshFailureStaysInlineAndRetryHandlesEmptySockets() async throws {
-        final class Runner: PortCommandRunning {
+        final class Runner: PortCommandRunning, @unchecked Sendable {
             var first = true
             func run(executableURL: URL, arguments: [String], timeout: TimeInterval, outputLimit: Int) throws -> PortCommandOutput {
                 defer { first = false }
@@ -567,6 +614,20 @@ final class InteractionTests: XCTestCase {
                 XCTAssertLessThanOrEqual(table.tableColumns.filter { !$0.isHidden }.reduce(0) { $0 + $1.width }, table.bounds.width + 1)
             }
             try capture(window, route.rawValue + "-min")
+            if route == .developer {
+                let workspace = try XCTUnwrap(views.compactMap { $0 as? DeveloperToolsView }.first)
+                let suite = "test.tools." + UUID().uuidString
+                workspace.defaults = try XCTUnwrap(UserDefaults(suiteName:suite))
+                defer { workspace.defaults.removePersistentDomain(forName:suite) }
+                for id in ["json","qr","wifi","emoji","diff","uuid"] {
+                    let tool = try XCTUnwrap(DeveloperTool.spotlight("developer.tool." + id))
+                    center.openDeveloperTool(tool)
+                    try await Task.sleep(for:.milliseconds(130))
+                    window.layoutIfNeeded()
+                    XCTAssertTrue(labels(window.contentView!).contains(tool.name))
+                    try capture(window,"developer-" + id)
+                }
+            }
             window.setContentSize(NSSize(width: 1080, height: 724))
         }
         XCTAssertEqual(saves, 0)
@@ -610,13 +671,21 @@ final class InteractionTests: XCTestCase {
 
     @MainActor
     func testAuxiliaryWindows() async throws {
+        func trace(_ step: String) {
+            guard ProcessInfo.processInfo.environment["CI"] != nil else { return }
+            FileHandle.standardError.write(Data("AppKit test — \(step)\n".utf8))
+        }
+        trace("prepare fixture")
         let (store, clipboard) = try await fixture()
         let file = try XCTUnwrap(Bundle.module.url(forResource: "rar-legacy-v2.rar", withExtension: nil, subdirectory: "Fixtures"))
+        trace("create browser")
         let browser = try ArchiveBrowserWindowController(archiveURL: file)
+        trace("create progress window")
         let progress = ContextMenuProgressWindowController()
         progress.update(detail: "正在解压项目文档", fractionCompleted: 0.64)
         let usage = PortUsage(port: 8080, protocolName: "TCP", endpoint: "127.0.0.1:8080", pid: 999999,
                               command: "example", user: "mac", executablePath: "/usr/bin/example", bundlePath: nil, processIdentity: nil)
+        trace("create controllers")
         let controllers: [(String, NSWindowController)] = [
             ("browser", browser),
             ("options", ArchiveCompressionOptionsWindowController(urls: [file], config: .defaultValue,
@@ -628,21 +697,25 @@ final class InteractionTests: XCTestCase {
             ("detail", PortDetailWindowController(usage: usage, manager: PortManager()))
         ]
         for (name, controller) in controllers {
+            trace("layout " + name)
             let window = try XCTUnwrap(controller.window)
             if name == "browser" { window.setContentSize(window.minSize) }
             try checkMaterial(in: window)
             try capture(window, name)
         }
+        trace("permission guide")
         let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 318, height: 184),
                             styleMask: [.titled, .closable], backing: .buffered, defer: false)
         MacGlassSurface.installPanel(in: panel, content: PermissionGuidePanelView(pane: .accessibility, appURL: Bundle.main.bundleURL))
         try checkMaterial(in: panel)
         try capture(panel, "permission")
+        trace("clipboard preview")
         let history = ClipboardHistoryWindowController(controller: clipboard)
         panel.setContentSize(NSSize(width: 540, height: 410))
         panel.contentView = history.makePreviewContentView(for: try XCTUnwrap(clipboard.history.first), url: file)
         try checkMaterial(in: panel)
         try capture(panel, "preview")
+        trace("finished previews")
     }
 
     @MainActor
@@ -692,6 +765,7 @@ final class InteractionTests: XCTestCase {
     @MainActor
     private func capture(_ window: NSWindow, _ name: String) throws {
         guard let dir = ProcessInfo.processInfo.environment["MAC_TOOL_QA_CAPTURES"] else { return }
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         let view = try XCTUnwrap(window.contentView)
         for appearance in [NSAppearance.Name.aqua, .darkAqua] {
             window.appearance = NSAppearance(named: appearance)

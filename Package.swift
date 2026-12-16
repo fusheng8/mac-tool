@@ -1,4 +1,4 @@
-// swift-tools-version: 6.0
+// swift-tools-version: 6.2
 
 import PackageDescription
 
@@ -14,10 +14,17 @@ let package = Package(
         .library(name: "MacToolBridge", targets: ["MacToolBridge"])
     ],
     dependencies: [
+        .package(url: "https://github.com/krzyzanowskim/CryptoSwift.git", from: "1.8.4"),
+        .package(url: "https://github.com/jpsim/Yams.git", from: "6.3.0"),
+        .package(url: "https://github.com/LebJe/TOMLKit.git", from: "0.6.0"),
+        .package(url: "https://github.com/swiftlang/swift-cmark.git", from: "0.7.1"),
+        .package(url: "https://github.com/PhoneNumberKit/PhoneNumberKit.git", from: "5.1.0"),
         .package(url: "https://github.com/groue/GRDB.swift.git", .upToNextMajor(from: "7.10.0")),
         .package(url: "https://github.com/sparkle-project/Sparkle.git", .upToNextMajor(from: "2.9.0"))
     ],
     targets: [
+        .target(name: "CVaporBcrypt"),
+        .target(name: "CQRCode"),
         .target(
             name: "DDCBackend",
             publicHeadersPath: "include",
@@ -45,16 +52,24 @@ let package = Package(
             name: "MacToolApp",
             dependencies: [
                 "DDCBackend",
+                "CVaporBcrypt",
+                "CQRCode",
+                .product(name: "CryptoSwift", package: "CryptoSwift"),
+                .product(name: "Yams", package: "Yams"),
+                .product(name: "TOMLKit", package: "TOMLKit"),
+                .product(name: "cmark-gfm", package: "swift-cmark"),
+                .product(name: "PhoneNumberKit", package: "PhoneNumberKit"),
                 "MacToolCore",
                 "MacToolBridge",
                 .product(name: "GRDB", package: "GRDB.swift"),
                 .product(name: "Sparkle", package: "Sparkle")
             ],
             resources: [
-                .process("Resources")
+                .process("Resources"),
+                .copy("DeveloperTools")
             ],
             swiftSettings: [
-                .swiftLanguageMode(.v5)
+                .swiftLanguageMode(.v6)
             ],
             linkerSettings: [
                 .linkedFramework("AppKit"),
@@ -81,7 +96,7 @@ let package = Package(
         ),
         .testTarget(
             name: "MacToolAppTests",
-            dependencies: ["MacToolApp", "MacToolCore", "MacToolBridge"],
+            dependencies: ["MacToolApp", "MacToolCore", "MacToolBridge", .product(name: "GRDB", package: "GRDB.swift")],
             resources: [.copy("Fixtures")]
         )
     ]

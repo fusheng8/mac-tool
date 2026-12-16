@@ -65,11 +65,14 @@ struct InterfaceCounters {
 }
 
 /// Confined to the sampling queue. Expensive device queries run at most twice per minute.
-final class SystemInfoProvider {
+final class SystemInfoProvider: @unchecked Sendable {
+    private let sampleLock = NSLock()
     private var previous: SystemInfoSnapshot?
     private var lastRefresh: TimeInterval = -.infinity
 
     func sample() -> SystemInfoSnapshot {
+        sampleLock.lock()
+        defer { sampleLock.unlock() }
         let now = ProcessInfo.processInfo.systemUptime
         if now - lastRefresh >= 30 {
             previous = nil
@@ -129,7 +132,7 @@ final class SystemInfoProvider {
             return nil
         }
 
-        let value = String(cString: buffer).trimmingCharacters(in: .whitespacesAndNewlines)
+        let value = String(decoding: buffer.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         return value.isEmpty ? nil : value
     }
 
@@ -182,7 +185,7 @@ final class SystemInfoProvider {
             return nil
         }
 
-        let pageSize = UInt64(vm_kernel_page_size)
+        let pageSize = UInt64(getpagesize())
         return SystemMemorySnapshot(
             pageSize: pageSize,
             freeBytes: UInt64(stats.free_count) * pageSize,
@@ -302,7 +305,7 @@ private extension SystemInfoProvider {
                 guard message.ifm_flags & IFF_UP != 0 else { continue }
                 var name = [CChar](repeating: 0, count: Int(IF_NAMESIZE))
                 guard if_indextoname(UInt32(message.ifm_index), &name) != nil else { continue }
-                let key = String(cString: name)
+                let key = String(decoding: name.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self)
                 if key.hasPrefix("en") {
                     counters[key] = InterfaceCounters(received: message.ifm_data.ifi_ibytes, sent: message.ifm_data.ifi_obytes)
                 }

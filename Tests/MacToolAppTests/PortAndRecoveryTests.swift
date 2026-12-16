@@ -453,7 +453,11 @@ final class DisplayDisconnectSafetyTests: XCTestCase {
         XCTAssertFalse(reloadedStore.displayAutomationAllowed)
         let controller = SoftDisconnectController(detector: detector, backend: backend, store: reloadedStore)
 
-        controller.applyDesiredDisplayStates(store: reloadedStore, reason: "app-start")
+        let automation = AutomationController(store: reloadedStore, disconnect: controller)
+        let applied = expectation(description: "background display reconciliation")
+        automation.onChange = { applied.fulfill() }
+        automation.applyAll(reason: "app-start")
+        wait(for: [applied], timeout: 3)
 
         XCTAssertTrue(environment.display(id: builtIn.runtimeDisplayID)?.isActive == false)
         XCTAssertTrue(reloadedStore.lastSeenDisplays.first {
@@ -609,6 +613,44 @@ final class DisplayDisconnectSafetyTests: XCTestCase {
         XCTAssertFalse(controller.desiredCloseEnabled(profile: migratedExternal))
     }
 
+    func testDDCRejectsInvalidInputsBeforeCallingHardware() {
+        var screen = display(id: 7, name: "Demo", builtIn: false)
+        screen.edidUUID = ""
+        let ddc = DDCController()
+        XCTAssertThrowsError(try ddc.readVCP(display: screen, code: "invalid"))
+        XCTAssertThrowsError(try ddc.probe(display: screen))
+        XCTAssertThrowsError(try ddc.writeVCP(display: screen, code: "bad!", value: 40))
+        XCTAssertThrowsError(try ddc.writeVCP(display: screen, code: "0x10", value: 256))
+        XCTAssertThrowsError(try ddc.writeVCP(display: screen, code: "0x10", value: 50))
+    }
+
+    func testRecoveryRetryDoesNotBlockOtherDisplaysAndCanBeCancelled() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = ProfileStore(configURL: root.appendingPathComponent("config.json"),
+                                 stateURL: root.appendingPathComponent("state.json"), finderSyncConfigURL: nil)
+        let missing = profile(for: display(id: 10, name: "Missing", builtIn: false))
+        let screen = display(id: 11, name: "Available", builtIn: false)
+        let available = profile(for: screen)
+        let controller = SoftDisconnectController(detector: DisplayDetector(displayProvider: { [screen] }),
+                                                  backend: RecordingDisplayBackend(), store: store)
+        let statuses = RuntimeStatusStore()
+        let recovery = RecoveryManager(store: store, disconnect: controller,
+            automation: AutomationController(store: store, disconnect: controller), statuses: statuses, retryInterval: 0.2)
+        recovery.attemptReconnect(profile: missing, maxAttempts: 3)
+        recovery.attemptReconnect(profile: available)
+        let done = expectation(description: "both first attempts")
+        controller.operationQueue.async { done.fulfill() }
+        wait(for: [done], timeout: 1)
+        XCTAssertEqual(statuses.status(for: missing.id).status, .reconnectFailed)
+        XCTAssertEqual(statuses.status(for: available.id).status, .detected)
+        recovery.cancelCountdown(profileId: missing.id)
+        let settled = expectation(description: "cancelled retry")
+        controller.operationQueue.asyncAfter(deadline: .now() + 0.3) { settled.fulfill() }
+        wait(for: [settled], timeout: 1)
+        XCTAssertEqual(statuses.status(for: missing.id).status, .disconnected)
+    }
+
     private func display(id: UInt32, name: String, builtIn: Bool, active: Bool = true) -> DisplaySnapshot {
         DisplaySnapshot(
             runtimeDisplayID: id,
@@ -743,6 +785,20 @@ private final class MutatingDisplayBackend: DisplayBackend, @unchecked Sendable 
 }
 
 final class PortSafetyTests: XCTestCase {
+    func testPartialUDPFailurePreservesTCPResultsWithWarning() throws {
+        struct Runner: PortCommandRunning {
+            func run(executableURL: URL, arguments: [String], timeout: TimeInterval, outputLimit: Int) throws -> PortCommandOutput {
+                if arguments.contains("-iUDP") { throw PortManagerError.commandFailed("timeout") }
+                return PortCommandOutput(exitCode: 0, stdout: Data("p987650\nctest\nLuser\nPTCP\nn*:8080\n".utf8), stderr: Data())
+            }
+        }
+        let manager = PortManager(commandRunner: Runner())
+        let scan = try manager.scanListeningPorts()
+        XCTAssertEqual(scan.usages.map(\.port), [8080])
+        XCTAssertTrue(scan.udpError?.contains("UDP") == true)
+        XCTAssertThrowsError(try manager.listListeningPorts())
+    }
+
     func testConnectedUDPSocketIsNotReportedAsListening() throws {
         let identity = PortProcessIdentity(pid: 100, startTimeMicroseconds: 1, executablePath: "/tmp/test")
         let runner = StubPortCommandRunner(
@@ -854,13 +910,13 @@ private final class StubPortCommandRunner: PortCommandRunning {
     }
 }
 
-private final class StubPortProcessInspector: PortProcessInspecting {
+private final class StubPortProcessInspector: PortProcessInspecting, @unchecked Sendable {
     var currentIdentity: PortProcessIdentity?
     init(identity: PortProcessIdentity?) { currentIdentity = identity }
     func identity(pid: Int32) -> PortProcessIdentity? { currentIdentity }
 }
 
-private final class StubPortSignalSender: PortSignalSending {
+private final class StubPortSignalSender: PortSignalSending, @unchecked Sendable {
     private(set) var sent: [(signal: Int32, pid: Int32)] = []
     func send(_ signal: Int32, to pid: Int32) throws { sent.append((signal, pid)) }
 }

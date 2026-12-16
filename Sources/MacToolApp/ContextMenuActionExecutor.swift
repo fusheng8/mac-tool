@@ -19,12 +19,12 @@ enum ContextMenuActionError: LocalizedError {
 }
 
 final class ContextMenuActionExecutor {
-    private let progressHandler: ((ArchiveActionExecutor.Progress) -> Void)?
+    private let progressHandler: (@Sendable (ArchiveActionExecutor.Progress) -> Void)?
     private let archivePasswords: [String: String]
     private let archiveCancellation: ArchiveCancellationToken?
 
     init(
-        progressHandler: ((ArchiveActionExecutor.Progress) -> Void)? = nil,
+        progressHandler: (@Sendable (ArchiveActionExecutor.Progress) -> Void)? = nil,
         archivePasswords: [String: String] = [:],
         archiveCancellation: ArchiveCancellationToken? = nil
     ) {

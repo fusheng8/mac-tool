@@ -3,6 +3,7 @@ import QuartzCore
 
 /// The view always holds the final state. Short, keyed animations only affect
 /// presentation, so a second click can immediately supersede the first.
+@MainActor
 enum MacMotion {
     static let ease = CAMediaTimingFunction(controlPoints: 0.22, 0.76, 0.28, 1)
     static let transition: TimeInterval = 0.21

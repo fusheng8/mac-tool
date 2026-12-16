@@ -47,29 +47,39 @@ final class RecoveryCountdownRegistry: @unchecked Sendable {
     }
 }
 
-final class RecoveryManager {
+final class RecoveryManager: @unchecked Sendable {
     private let store: ProfileStore
     private let disconnect: SoftDisconnectController
     private let automation: AutomationController
     private let statuses: RuntimeStatusStore
     private let logger: AppLogger
     private let countdowns = RecoveryCountdownRegistry()
-    private let queue = DispatchQueue(label: "mac-tool.Recovery")
+    private var queue: DispatchQueue { disconnect.operationQueue }
+    private let retryLock = NSLock()
+    private var retries: [String: UUID] = [:]
+    private let retryInterval: TimeInterval
 
-    var onCountdownTick: (() -> Void)?
+    private let callbackLock = NSLock()
+    private var callback: (@Sendable () -> Void)?
+    var onCountdownTick: (@Sendable () -> Void)? {
+        get { callbackLock.withLock { callback } }
+        set { callbackLock.withLock { callback = newValue } }
+    }
 
     init(
         store: ProfileStore,
         disconnect: SoftDisconnectController,
         automation: AutomationController,
         statuses: RuntimeStatusStore,
-        logger: AppLogger = .shared
+        logger: AppLogger = .shared,
+        retryInterval: TimeInterval = 5
     ) {
         self.store = store
         self.disconnect = disconnect
         self.automation = automation
         self.statuses = statuses
         self.logger = logger
+        self.retryInterval = retryInterval
     }
 
     deinit {
@@ -99,6 +109,7 @@ final class RecoveryManager {
     }
 
     func beginCountdown(profile: DisplayProfile, display: DisplaySnapshot) {
+        invalidateAttempts(profileId: profile.id)
         guard profile.disconnect.autoReconnect else {
             return
         }
@@ -132,7 +143,12 @@ final class RecoveryManager {
         onCountdownTick?()
     }
 
+    private func invalidateAttempts(profileId: String) {
+        retryLock.withLock { retries[profileId] = nil }
+    }
+
     func cancelCountdown(profileId: String) {
+        invalidateAttempts(profileId: profileId)
         countdowns.remove(profileID: profileId)?.cancel()
         store.clearPendingReconnect(profileId: profileId)
         statuses.set(.disconnected, profileId: profileId, message: "已取消自动恢复")
@@ -148,27 +164,36 @@ final class RecoveryManager {
 
     func attemptReconnect(profile: DisplayProfile, maxAttempts: Int = 1) {
         countdowns.remove(profileID: profile.id)?.cancel()
+        let token = UUID()
+        retryLock.withLock { retries[profile.id] = token }
         statuses.set(.reconnecting, profileId: profile.id)
         onCountdownTick?()
+        scheduleAttempt(profile, token: token, remaining: max(1, maxAttempts), delay: 0)
+    }
 
-        queue.async { [weak self] in
-            guard let self else { return }
-            for attempt in 1...maxAttempts {
-                do {
-                    let fallbackDisplay = self.store.pendingReconnects.first { $0.profileId == profile.id }?.displaySnapshot
-                    try self.disconnect.reconnect(profile: profile, fallbackDisplay: fallbackDisplay)
-                    self.store.clearPendingReconnect(profileId: profile.id)
-                    self.statuses.set(.detected, profileId: profile.id, message: "已重新连接")
-                    self.logger.info("\(profile.name) 重新连接成功")
-                    DispatchQueue.main.async { self.onCountdownTick?() }
-                    return
-                } catch {
-                    self.statuses.set(.reconnectFailed, profileId: profile.id, message: error.localizedDescription)
-                    self.logger.error("\(profile.name) 重新连接失败，第 \(attempt) 次尝试：\(error.localizedDescription)")
-                    DispatchQueue.main.async { self.onCountdownTick?() }
-                    Thread.sleep(forTimeInterval: 5)
+    private func scheduleAttempt(_ profile: DisplayProfile, token: UUID, remaining: Int, delay: TimeInterval) {
+        queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, self.retryLock.withLock({ self.retries[profile.id] == token }) else { return }
+            let fallback = self.store.pendingReconnects.first { $0.profileId == profile.id }?.displaySnapshot
+            let result = Result { try self.disconnect.reconnect(profile: profile, fallbackDisplay: fallback) }
+            guard self.retryLock.withLock({ self.retries[profile.id] == token }) else { return }
+            switch result {
+            case .success:
+                self.store.clearPendingReconnect(profileId: profile.id)
+                self.statuses.set(.detected, profileId: profile.id, message: "已重新连接")
+                self.logger.info("\(profile.name) 重新连接成功")
+            case .failure(let error):
+                self.statuses.set(.reconnectFailed, profileId: profile.id, message: error.localizedDescription)
+                self.logger.error("\(profile.name) 重新连接失败：\(error.localizedDescription)")
+            }
+            if case .failure = result, remaining > 1 {
+                self.scheduleAttempt(profile, token: token, remaining: remaining - 1, delay: self.retryInterval)
+            } else {
+                self.retryLock.withLock {
+                    if self.retries[profile.id] == token { self.retries[profile.id] = nil }
                 }
             }
+            DispatchQueue.main.async { self.onCountdownTick?() }
         }
     }
 }

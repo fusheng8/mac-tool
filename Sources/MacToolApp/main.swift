@@ -4,6 +4,7 @@ import CoreSpotlight
 import Darwin
 import Foundation
 import MacToolBridge
+import MacToolCore
 import Sparkle
 import UniformTypeIdentifiers
 
@@ -184,10 +185,12 @@ if CommandLine.arguments.contains("--list-displays") {
     exit(0)
 }
 
+@MainActor
 private enum AppRuntime {
     static var isSecondaryInstance = false
 }
 
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let store = ProfileStore()
     private let detector = DisplayDetector()
@@ -199,7 +202,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var menuBar: MenuBarController!
     private var clipboard: ClipboardHistoryController!
     private var updaterController: SPUStandardUpdaterController!
-    private let spotlightIndexer = SpotlightActionIndexer()
+    private let spotlightIndexer = SpotlightActionIndexer.shared
     private var didIndexSpotlightActions = false
     private var didStartDisplayRestoreWatchdog = false
     private var progressWindows: [UUID: ContextMenuProgressWindowController] = [:]
@@ -285,6 +288,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         )
         startDisplayRestoreWatchdogIfNeeded()
+        indexSpotlightActionsIfNeeded()
+        DispatchQueue.global(qos: .utility).async { ArchivePreviewCache.cleanExpired() }
 
         statuses.onChange = { [weak self] in
             DispatchQueue.main.async {
@@ -321,10 +326,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         DistributedNotificationCenter.default().removeObserver(self)
-        if hasDisplayBackgroundWork() {
-            disconnect?.restoreDefaultDisplayState(store: store, reason: "应用退出")
-        }
         automation?.stop()
+        if let disconnect {
+            disconnect.operationQueue.sync {
+                if hasDisplayBackgroundWork() {
+                    disconnect.restoreDefaultDisplayState(store: store, reason: "应用退出")
+                }
+            }
+        }
         clipboard?.stop()
         try? store.markApplicationStoppedCleanly()
         AppLogger.shared.info("Mac助手已退出")
@@ -399,6 +408,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func application(_ application: NSApplication, willContinueUserActivityWithType userActivityType: String) -> Bool {
+        userActivityType == CSSearchableItemActionType
+    }
+
     func application(
         _ application: NSApplication,
         continue userActivity: NSUserActivity,
@@ -414,6 +427,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return false
         }
 
+        if let tool = DeveloperTool.spotlight(identifier) {
+            DispatchQueue.main.async { [weak self] in self?.menuBar.openSettings(page: .developer, tool: tool) }
+            return true
+        }
         switch identifier {
         case SpotlightActionIdentifier.portManagement:
             DispatchQueue.main.async { [weak self] in
@@ -434,7 +451,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
            let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
            let page = components.queryItems?.first(where: { $0.name == "page" })?.value {
             if let route = ControlCenterRoute.deepLink(page) {
-                menuBar.openSettings(page: route)
+                let port = components.queryItems?.first(where: { $0.name == "port" })?.value.flatMap(ControlCenterRoute.portNumber)
+                let id = components.queryItems?.first(where: { $0.name == "tool" })?.value
+                let tool = route == .developer ? DeveloperTool.all.first { $0.id == id } : nil
+                menuBar.openSettings(page: route, port: route == .ports ? port : nil, tool: tool)
             }
             return
         }
@@ -516,6 +536,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             AppLogger.shared.error("拒绝缺少签名的 Finder 请求。")
             return
         }
+        let menu = store.contextMenu
+        guard menu.enabled else { return }
+        let shortcuts = menu.shortcuts ?? []
+        let extras = menu.fileToolsEnabled == false ? [] : FinderTool.allCases.map(\.rawValue)
         let request: FinderActionRequest
         do {
             let key = try BridgeCredentialFile.read(at: AppPaths.finderBridgeCredentialURL)
@@ -523,15 +547,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 payload: payload,
                 signature: signature,
                 keyData: key,
-                allowedActions: Set(ContextMenuItemID.allCases.map(\.rawValue))
+                allowedActions: Set(ContextMenuItemID.allCases.map(\.rawValue) + extras + shortcuts.map(\.action))
             )
         } catch {
             AppLogger.shared.error("拒绝无效 Finder 请求：\(error.localizedDescription)")
             return
         }
-        guard shouldHandleContextMenuRequest(request.id.uuidString),
-              let itemID = ContextMenuItemID(rawValue: request.action) else { return }
+        guard shouldHandleContextMenuRequest(request.id.uuidString) else { return }
         let urls = request.paths.map { URL(fileURLWithPath: $0) }
+        if let tool = FinderTool(rawValue: request.action) { FileTools.run(tool, urls: urls); return }
+        if let shortcut = shortcuts.first(where: { $0.action == request.action }) { FileTools.run(shortcut, urls: urls); return }
+        guard let itemID = ContextMenuItemID(rawValue: request.action) else { return }
         if requiresDestructiveConfirmation(itemID), !confirmDestructiveFinderAction(itemID: itemID, urls: urls) {
             AppLogger.shared.info("用户取消了需二次确认的 Finder 动作：\(request.action)")
             return
@@ -563,9 +589,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.alertStyle = .warning
         alert.messageText = "确认执行“\(itemID.title)”？"
         alert.informativeText = "成功解压后将删除原压缩文件。即将处理 \(urls.count) 项，此操作需要再次确认。"
-        alert.addButton(withTitle: "继续")
-        alert.addButton(withTitle: "取消")
-        return alert.runModal() == .alertFirstButtonReturn
+        alert.addSafeConfirmation("继续")
+        return alert.runModal() == .alertSecondButtonReturn
     }
 
     private func performContextMenuAction(itemID: ContextMenuItemID, rawAction: String, urls: [URL]) {
@@ -588,6 +613,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let taskID = UUID()
         let archiveCancellation = itemID.isArchiveAction ? ArchiveCancellationToken() : nil
         if itemID.isArchiveAction {
+            ArchiveTaskCenter.shared.begin(taskID, title: itemID.title + " · " + (urls.first?.lastPathComponent ?? ""),
+                cancel: { archiveCancellation?.cancel() }) { [weak self] in
+                    self?.performContextMenuAction(itemID: itemID, rawAction: rawAction, urls: urls)
+                }
             showArchiveProgress(
                 taskID: taskID, title: itemID.title,
                 detail: "准备处理 \(max(urls.count, 1)) 项",
@@ -615,7 +644,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                 }
             } catch ArchiveEngineError.cancelled {
-                DispatchQueue.main.async { [weak self] in self?.progressWindows[taskID]?.showCancelled() }
+                DispatchQueue.main.async { [weak self] in
+                    ArchiveTaskCenter.shared.finish(taskID, error: "已取消")
+                    self?.progressWindows[taskID]?.showCancelled()
+                }
             } catch {
                 AppLogger.shared.error("右键菜单动作执行失败：\(rawAction)：\(error.localizedDescription)")
                 DispatchQueue.main.async {
@@ -623,7 +655,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 if itemID.isArchiveAction {
                     DispatchQueue.main.async { [weak self] in
-                        self?.progressWindows[taskID]?.showError(detail: error.localizedDescription)
+                        ArchiveTaskCenter.shared.finish(taskID, error: error.localizedDescription)
+                    self?.progressWindows[taskID]?.showError(detail: error.localizedDescription)
                     }
                 } else {
                     NSSound.beep()
@@ -655,6 +688,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func performCustomCompression(urls: [URL], options: ArchiveCompressionOptions) {
         let cancellation = ArchiveCancellationToken()
         let taskID = UUID()
+        ArchiveTaskCenter.shared.begin(taskID, title: "压缩 · " + (urls.first?.lastPathComponent ?? ""),
+            cancel: { cancellation.cancel() }) { [weak self] in self?.showCompressionOptions(urls: urls) }
         showArchiveProgress(taskID: taskID, title: "压缩", detail: "准备处理 \(max(urls.count, 1)) 项", cancellation: cancellation)
         let resultURL = urls.first?.deletingLastPathComponent()
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -666,12 +701,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }, cancellation: cancellation)
                 try executor.compress(urls: urls, options: options)
                 DispatchQueue.main.async { [weak self] in
+                    ArchiveTaskCenter.shared.finish(taskID, location: resultURL)
                     self?.progressWindows[taskID]?.showSuccess(detail: "压缩已完成，共处理 \(urls.count) 项", resultURL: resultURL)
                 }
             } catch ArchiveEngineError.cancelled {
-                DispatchQueue.main.async { [weak self] in self?.progressWindows[taskID]?.showCancelled() }
+                DispatchQueue.main.async { [weak self] in
+                    ArchiveTaskCenter.shared.finish(taskID, error: "已取消")
+                    self?.progressWindows[taskID]?.showCancelled()
+                }
             } catch {
                 DispatchQueue.main.async { [weak self] in
+                    ArchiveTaskCenter.shared.finish(taskID, error: error.localizedDescription)
                     self?.progressWindows[taskID]?.showError(detail: error.localizedDescription)
                 }
             }
@@ -694,10 +734,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let detail = progress.total > 1
             ? "\(progress.message)（\(progress.current)/\(progress.total)）"
             : progress.message
+        ArchiveTaskCenter.shared.update(taskID, detail, fraction: progress.fractionCompleted)
         progressWindows[taskID]?.update(detail: detail, fractionCompleted: progress.fractionCompleted)
     }
 
     private func showArchiveSuccess(taskID: UUID, itemID: ContextMenuItemID, count: Int, resultURL: URL?) {
+        ArchiveTaskCenter.shared.finish(taskID, location: resultURL)
         progressWindows[taskID]?.showSuccess(
             detail: "\(itemID.title) 已完成，共处理 \(max(count, 1)) 项",
             resultURL: resultURL,

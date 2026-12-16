@@ -9,12 +9,12 @@ enum MacAssistantNotifier {
         let center = UNUserNotificationCenter.current()
         center.getNotificationSettings { settings in
             if settings.authorizationStatus == .notDetermined {
-                center.requestAuthorization(options: [.alert]) { granted, error in
+                UNUserNotificationCenter.current().requestAuthorization(options: [.alert]) { granted, error in
                     if let error { AppLogger.shared.error("通知权限请求失败：\(error.localizedDescription)") }
-                    if granted { deliver(center: center, title: title, message: message) }
+                    if granted { deliver(center: UNUserNotificationCenter.current(), title: title, message: message) }
                 }
             } else if settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional {
-                deliver(center: center, title: title, message: message)
+                deliver(center: UNUserNotificationCenter.current(), title: title, message: message)
             }
         }
     }
@@ -73,37 +73,41 @@ enum SystemCapabilities {
         return "\(title)：未找到（搜索 /usr/bin、/bin、/usr/local/bin、/opt/homebrew/bin）"
     }
 
-    static func finderExtensionStatus() -> (enabled: Bool?, detail: String) {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/pluginkit")
-        process.arguments = ["-m", "-A", "-i", finderExtensionBundleIdentifier]
+    private static let pluginQueue = DispatchQueue(label: "mac-tool.finder-extension", qos: .utility)
+    @MainActor private static var lastCheck: (time: TimeInterval, enabled: Bool?)?
+    @MainActor private static var pendingChecks: [@MainActor (Bool?) -> Void] = []
 
-        let outputPipe = Pipe()
-        process.standardOutput = outputPipe
-        process.standardError = outputPipe
-
-        do {
-            try process.run()
-            process.waitUntilExit()
-        } catch {
-            return (nil, "无法运行 pluginkit：\(error.localizedDescription)")
+    @MainActor
+    static func finderExtensionStatus(refresh: Bool = false, completion: @escaping @MainActor (Bool?) -> Void) {
+        if !refresh, let cached = lastCheck, ProcessInfo.processInfo.systemUptime - cached.time < 15 {
+            completion(cached.enabled)
+            return
         }
-
-        let data = outputPipe.fileHandleForReading.readDataToEndOfFile()
-        let output = String(data: data, encoding: .utf8)?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-
-        guard process.terminationStatus == 0, !output.isEmpty else {
-            return (false, "系统未返回 Finder 扩展状态，请在系统设置中确认扩展是否启用。")
+        pendingChecks.append(completion)
+        guard pendingChecks.count == 1 else { return }
+        pluginQueue.async {
+            let result = runPluginKit(arguments: ["-m", "-A", "-i", finderExtensionBundleIdentifier])
+            let enabled = result.flatMap { parseFinderStatus($0.stdoutString) }
+            DispatchQueue.main.async {
+                lastCheck = (ProcessInfo.processInfo.systemUptime, enabled)
+                let callbacks = pendingChecks
+                pendingChecks.removeAll()
+                callbacks.forEach { $0(enabled) }
+            }
         }
+    }
 
-        if output.contains("+") {
-            return (true, "Finder 扩展已启用。")
+    static func parseFinderStatus(_ output: String) -> Bool? {
+        // A hyphen inside the bundle identifier is not a disabled marker.
+        var disabled = false
+        for line in output.split(whereSeparator: \.isNewline) where line.contains(finderExtensionBundleIdentifier) {
+            switch line.trimmingCharacters(in: .whitespaces).first {
+            case "+": return true
+            case "-": disabled = true
+            default: continue
+            }
         }
-        if output.contains("-") {
-            return (false, "Finder 扩展已安装但未启用。")
-        }
-        return (nil, output)
+        return disabled ? false : nil
     }
 
     static func registerArchiveDocumentHandlers() {
@@ -153,27 +157,26 @@ enum SystemCapabilities {
             return
         }
 
-        let addResult = runPluginKit(arguments: ["-a", extensionURL.path])
-        let enableResult = runPluginKit(arguments: ["-e", "use", "-i", finderExtensionBundleIdentifier])
-        if addResult && enableResult {
+        pluginQueue.async {
+            guard runPluginKit(arguments: ["-a", extensionURL.path]) != nil,
+                  runPluginKit(arguments: ["-e", "use", "-i", finderExtensionBundleIdentifier]) != nil else {
+                AppLogger.shared.error("Finder Sync 扩展重新注册失败。")
+                return
+            }
+            DispatchQueue.main.async { lastCheck = nil }
             AppLogger.shared.info("Finder Sync 扩展已重新注册。")
-        } else {
-            AppLogger.shared.error("Finder Sync 扩展重新注册失败。")
         }
     }
 
-    private static func runPluginKit(arguments: [String]) -> Bool {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/pluginkit")
-        process.arguments = arguments
-
+    private static func runPluginKit(arguments: [String]) -> BoundedCommandRunner.Result? {
         do {
-            try process.run()
-            process.waitUntilExit()
-            return process.terminationStatus == 0
+            let result = try BoundedCommandRunner().run(executableURL: URL(fileURLWithPath: "/usr/bin/pluginkit"),
+                                                        arguments: arguments, timeout: 5, outputLimit: 256 * 1024)
+            guard result.status == 0 else { return nil }
+            return result
         } catch {
             AppLogger.shared.error("无法运行 pluginkit：\(error.localizedDescription)")
-            return false
+            return nil
         }
     }
 }

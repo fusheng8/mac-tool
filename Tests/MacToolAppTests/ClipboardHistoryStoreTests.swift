@@ -1,5 +1,7 @@
 import AppKit
 import XCTest
+import GRDB
+import MacToolCore
 @testable import MacToolApp
 
 final class ClipboardHistoryStoreTests: XCTestCase {
@@ -67,6 +69,26 @@ final class ClipboardHistoryStoreTests: XCTestCase {
             retentionDays: 30
         )
         XCTAssertTrue(try fixture.store.search("", limit: -1).isEmpty)
+    }
+
+    func testFavoriteGroupsAndOCRSurviveIndependentLimitsAndDuplicate() throws {
+        let store = try makeStoreFixture().store
+        func item(_ value: String, saved: Bool = false) -> ClipboardHistoryItem {
+            makeItem(preview: value, plainText: value, storedTypes: [
+                ClipboardStoredType(type: "public.utf8-plain-text", data: Data(value.utf8))
+            ], isFavorite: saved)
+        }
+        let first = item("sample", saved: true)
+        _ = try store.insert(first, maxHistoryCount: 1, retentionDays: 30)
+        _ = try store.annotate(first.id, group: "My Group", text: "截图识别")
+        for value in ["old", "new", "sample"] {
+            _ = try store.insert(item(value), maxHistoryCount: 1, retentionDays: 30)
+        }
+        let all = try store.loadHistory(maxHistoryCount: 1, retentionDays: 30)
+        XCTAssertEqual(Set(all.map(\.previewText)), ["sample", "new"])
+        for query in ["group:My Group", "截图识别"] {
+            XCTAssertEqual(try store.search(query, limit: 10).map(\.previewText), ["sample"])
+        }
     }
 
     func testDuplicateInsertKeepsFavoriteState() throws {
@@ -268,10 +290,170 @@ final class ClipboardHistoryStoreTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: orphan.path))
     }
 
+    func testLegacySQLiteRollbackMergeAndRetry() throws {
+        let root = try makeTemporaryDirectory()
+        let legacy = root.appendingPathComponent("legacy.sqlite")
+        let crypto = ControllableClipboardCryptoProvider()
+        let fixture = try makeStoreFixture(rootDirectory: root, legacyDatabaseURL: legacy, cryptoProvider: crypto)
+        let favorite = makeItem(preview: "new", plainText: "new",
+            storedTypes: [.init(type: "public.html", data: Data("new".utf8))], isFavorite: true)
+        _ = try fixture.store.insert(favorite, maxHistoryCount: 10, retentionDays: 0)
+        let legacyID = UUID()
+        let attachmentID = UUID()
+        let legacyBlobs = root.appendingPathComponent("Clipboard/blobs")
+        try FileManager.default.createDirectory(at: legacyBlobs, withIntermediateDirectories: true)
+        let attachment = Data(repeating: 42, count: 40_000)
+        try attachment.write(to: legacyBlobs.appendingPathComponent("test.blob"))
+        do {
+            let queue = try DatabaseQueue(path: legacy.path)
+            try queue.write { db in
+                try db.execute(sql: """
+                    CREATE TABLE clipboard_items AS SELECT ? id, '2025-01-01T00:00:00.000Z' createdAt,
+                    '[]' sourcePathsJson, '[]' fileNamesJson, '[]' pasteboardTypesJson, '文本' contentType,
+                    'text' detailText, NULL imagePixelWidth, NULL imagePixelHeight, 3 byteCount,
+                    'Test' sourceApplicationName, 'test' sourceBundleIdentifier, 'old' plainText, 'old' previewText, 0 isFavorite
+                    """, arguments: [legacyID.uuidString])
+                try db.execute(sql: """
+                    CREATE TABLE clipboard_contents AS SELECT id itemId, 'public.utf8-plain-text' pasteboardType,
+                    'inline' storageMode, X'6F6C64' inlineData, NULL blobFileName, 0 sortOrder FROM clipboard_items
+                    """)
+                try db.execute(sql: """
+                    INSERT INTO clipboard_items SELECT ?, '2024-01-01T00:00:00.000Z',
+                    '[]', '[]', '[]', 'HTML', 'attachment', NULL, NULL, 40000,
+                    'Test', 'test', 'attachment', 'attachment', 0
+                    """, arguments: [attachmentID.uuidString.lowercased()])
+                try db.execute(sql: """
+                    INSERT INTO clipboard_contents VALUES (?, 'public.html', 'blob', NULL, 'test.blob', 0)
+                    """, arguments: [attachmentID.uuidString.lowercased()])
+            }
+            try queue.close()
+        }
+        let copy = try Data(contentsOf: legacy)
+        // Fail on the second record after the first has already written a blob.
+        crypto.failAfterSuccessfulSeals(3)
+        XCTAssertThrowsError(try fixture.store.loadHistory(maxHistoryCount: 10, retentionDays: 0))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: legacy.path))
+        XCTAssertEqual(try fixture.store.search("", limit: 10).map(\.id), [favorite.id])
+        XCTAssertEqual(try fixture.store.loadStoredTypes(itemID: favorite.id), favorite.storedTypes)
+        crypto.disableFailure()
+        let merged = try fixture.store.loadHistory(maxHistoryCount: 10, retentionDays: 0)
+        XCTAssertEqual(merged.map(\.id), [favorite.id, legacyID, attachmentID])
+        XCTAssertEqual(try fixture.store.loadStoredTypes(itemID: attachmentID).first?.data, attachment)
+        XCTAssertTrue(merged[0].isFavorite)
+        _ = try fixture.store.delete(legacyID)
+        try copy.write(to: legacy)
+        try FileManager.default.createDirectory(at: legacyBlobs, withIntermediateDirectories: true)
+        try attachment.write(to: legacyBlobs.appendingPathComponent("test.blob"))
+        let reopened = try makeStoreFixture(rootDirectory: root, legacyDatabaseURL: legacy, cryptoProvider: crypto)
+        XCTAssertEqual(try reopened.store.loadHistory(maxHistoryCount: 10, retentionDays: 0).map(\.id), [favorite.id, attachmentID])
+    }
+
+    func testPagedHistoryAndIncrementalWritesDoNotDecryptSnapshotAgain() throws {
+        let root = try makeTemporaryDirectory()
+        let source = root.appendingPathComponent("legacy.json")
+        let records = (0..<300).map { index in
+            makeItem(preview: "record", plainText: "record", storedTypes: [.init(type: "text", data: Data("\(index)".utf8))])
+        }
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode(records).write(to: source)
+        let crypto = ControllableClipboardCryptoProvider()
+        let fixture = try makeStoreFixture(rootDirectory: root, legacyHistoryURL: source, cryptoProvider: crypto)
+        let page = expectation(description: "first page")
+        let all = try fixture.store.loadHistory(maxHistoryCount: 300, retentionDays: 0) { items in
+            XCTAssertEqual(items.count, 128)
+            page.fulfill()
+        }
+        wait(for: [page], timeout: 1)
+        XCTAssertEqual(Set(all.map(\.id)), Set(records.map(\.id)))
+        let before = crypto.openCount
+        let pinned = try fixture.store.toggleFavorite(all.last!.id)
+        XCTAssertTrue(pinned.last!.isFavorite)
+        let added = makeItem(preview: "new", plainText: "new", storedTypes: [.init(type: "text", data: Data("new".utf8))])
+        let latest = try fixture.store.insert(added, maxHistoryCount: 300, retentionDays: 0)
+        XCTAssertEqual(latest.count, 301)
+        XCTAssertEqual(latest.first?.id, added.id)
+        XCTAssertTrue(latest.last!.isFavorite)
+        XCTAssertEqual(try fixture.store.countItems(kind: .text), 300)
+        XCTAssertEqual(try fixture.store.delete(added.id).count, 300)
+        XCTAssertEqual(crypto.openCount, before)
+        let reopened = try makeStoreFixture(rootDirectory: root, cryptoProvider: crypto)
+        XCTAssertEqual(try reopened.store.loadHistory(maxHistoryCount: 300, retentionDays: 0), Array(latest.dropFirst()))
+    }
+
+    func testRestoredJSONWithNewRowsAndCollidingIDPreservesNewHistory() throws {
+        let root = try makeTemporaryDirectory()
+        let source = root.appendingPathComponent("legacy.json")
+        let fixture = try makeStoreFixture(rootDirectory: root, legacyHistoryURL: source)
+        let favorite = makeItem(preview: "current", plainText: "current", storedTypes: [.init(type: "text", data: Data([1]))], isFavorite: true)
+        _ = try fixture.store.insert(favorite, maxHistoryCount: 10, retentionDays: 0)
+        var old = makeItem(preview: "old", plainText: "old", storedTypes: [.init(type: "text", data: Data([2]))])
+        old.id = favorite.id
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode([old]).write(to: source)
+        let merged = try fixture.store.loadHistory(maxHistoryCount: 10, retentionDays: 0)
+        XCTAssertEqual(merged.count, 2)
+        let more = makeItem(preview: "more", plainText: "more", storedTypes: [.init(type: "text", data: Data([3]))])
+        try encoder.encode([old, more]).write(to: source)
+        let replay = try fixture.store.loadHistory(maxHistoryCount: 10, retentionDays: 0)
+        XCTAssertEqual(Set(replay.map(\.id)), Set(merged.map(\.id) + [more.id]))
+        XCTAssertEqual(replay.first(where: { $0.id == favorite.id })?.isFavorite, true)
+    }
+
+    func testTrimImmediatelyRemovesInsertedBlob() throws {
+        let fixture = try makeStoreFixture()
+        let item = makeItem(preview: "image", plainText: "", storedTypes: [.init(type: "public.png", data: Data([42]))])
+        XCTAssertTrue(try fixture.store.insert(item, maxHistoryCount: 0, retentionDays: 0).isEmpty)
+        XCTAssertFalse(try containsFile(in: fixture.blobDirectory))
+    }
+
+    func testKeychainFailureDoesNotReplaceAnExistingKey() throws {
+        for result: Result<Data, Error> in [.failure(ClipboardCryptoError.keyMissing),
+                                           .failure(ClipboardCryptoError.keychain(-1)), .success(Data([1]))] {
+            XCTAssertThrowsError(try KeychainClipboardCryptoProvider(createIfMissing: false, read: { result },
+                                                                      save: { _ in XCTFail("unexpected key replacement") }))
+        }
+        var key = Data()
+        let provider = try KeychainClipboardCryptoProvider(createIfMissing: true, read: { .failure(ClipboardCryptoError.keyMissing) },
+                                                           save: { key = $0 })
+        XCTAssertEqual(key.count, 32)
+        let existing = try KeychainClipboardCryptoProvider(createIfMissing: false, read: { .success(key) },
+                                                           save: { _ in XCTFail("unexpected key replacement") })
+        let data = Data("test".utf8)
+        XCTAssertEqual(try existing.open(provider.seal(data)), data)
+        XCTAssertEqual(existing.authenticationHash(data), provider.authenticationHash(data))
+    }
+
+    func testPasswordManagerExclusionsIgnoreCase() {
+        for id in ClipboardPrivacyPolicy.knownPasswordManagerBundleIdentifiers.union(["io.enpass.Enpass", "com.lastpass.LastPass"]) {
+            XCTAssertTrue(ClipboardPrivacyPolicy.excludes(id.uppercased(), custom: [], skipPasswordManagers: true))
+            XCTAssertFalse(ClipboardPrivacyPolicy.excludes(id, custom: [], skipPasswordManagers: false))
+            XCTAssertTrue(ClipboardPrivacyPolicy.excludes(id, custom: ["  " + id.uppercased()], skipPasswordManagers: false))
+        }
+        XCTAssertFalse(ClipboardPrivacyPolicy.excludes("com.example.notes", custom: [], skipPasswordManagers: true))
+    }
+
+    func testDeferredOpeningPrecedesFirstQueuedLoad() throws {
+        let queue = DispatchQueue(label: "test.clipboard.open")
+        let store = try queue.sync {
+            let store = try makeStoreFixture(openingQueue: queue).store
+            XCTAssertEqual(store.encryptionStatus, "正在初始化…")
+            return store
+        }
+        try queue.sync {
+            XCTAssertNil(store.initializationError)
+            XCTAssertNotEqual(store.encryptionStatus, "正在初始化…")
+            XCTAssertTrue(try store.loadHistory(maxHistoryCount: 10, retentionDays: 30).isEmpty)
+        }
+    }
+
     private func makeStoreFixture(
         rootDirectory: URL? = nil,
         legacyHistoryURL: URL? = nil,
-        cryptoProvider: any ClipboardCryptoProviding = EphemeralClipboardCryptoProvider()
+        legacyDatabaseURL: URL? = nil,
+        cryptoProvider: any ClipboardCryptoProviding = EphemeralClipboardCryptoProvider(),
+        openingQueue: DispatchQueue? = nil
     ) throws -> (store: ClipboardHistoryStore, rootDirectory: URL, blobDirectory: URL, thumbnailDirectory: URL) {
         let root = try rootDirectory ?? makeTemporaryDirectory()
         let clipboardDirectory = root.appendingPathComponent("Clipboard", isDirectory: true)
@@ -280,11 +462,13 @@ final class ClipboardHistoryStoreTests: XCTestCase {
         let store = ClipboardHistoryStore(
             rootDirectory: clipboardDirectory,
             databaseURL: clipboardDirectory.appendingPathComponent("clipboard-v2.sqlite"),
+            legacyDatabaseURL: legacyDatabaseURL,
             blobDirectory: blobDirectory,
             thumbnailDirectory: thumbnailDirectory,
             thumbnailCacheDirectory: clipboardDirectory.appendingPathComponent("thumbnail-cache", isDirectory: true),
             legacyHistoryURL: legacyHistoryURL,
-            cryptoProvider: cryptoProvider
+            cryptoProvider: cryptoProvider,
+            openingQueue: openingQueue
         )
         return (store, root, blobDirectory, thumbnailDirectory)
     }
@@ -400,6 +584,11 @@ private final class ControllableClipboardCryptoProvider: ClipboardCryptoProvidin
         return try provider.seal(data)
     }
 
-    func open(_ data: Data) throws -> Data { try provider.open(data) }
+    private var opens = 0
+    var openCount: Int { lock.withLock { opens } }
+    func open(_ data: Data) throws -> Data {
+        lock.withLock { opens += 1 }
+        return try provider.open(data)
+    }
     func authenticationHash(_ data: Data) -> String { provider.authenticationHash(data) }
 }

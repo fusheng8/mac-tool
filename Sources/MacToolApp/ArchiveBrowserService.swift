@@ -37,11 +37,12 @@ enum ArchiveBrowserError: LocalizedError {
     }
 }
 
-final class ArchiveBrowserService {
+final class ArchiveBrowserService: Sendable {
     private let archiveURL: URL
     private let format: ArchiveFormat
     private let engine: ArchiveEngine
-    private let fileManager: FileManager
+    private let files: SharedFileManager
+    private var fileManager: FileManager { files.manager }
 
     init(
         archiveURL: URL,
@@ -50,7 +51,7 @@ final class ArchiveBrowserService {
     ) throws {
         self.archiveURL = archiveURL
         self.engine = engine
-        self.fileManager = fileManager
+        self.files = SharedFileManager(manager: fileManager)
         guard let format = ArchiveFormatDetector.detect(url: archiveURL) else {
             throw ArchiveBrowserError.unsupportedArchive(archiveURL.lastPathComponent)
         }
@@ -61,10 +62,12 @@ final class ArchiveBrowserService {
     var formatTitle: String { format.title }
     var supportsPassword: Bool { format == .zip || format == .sevenZip || format == .rar }
     var canAddItems: Bool {
-        format == .zip || format == .tar || format == .sevenZip || (format == .rar && ArchiveToolLocator().rarWriterURL() != nil)
+        if archiveURL.pathExtension == "001" { return false }
+        return format == .zip || format == .tar || format == .sevenZip || (format == .rar && ArchiveToolLocator().rarWriterURL() != nil)
     }
     var canDeleteItems: Bool {
-        format == .zip || format == .sevenZip || (format == .rar && ArchiveToolLocator().rarWriterURL() != nil)
+        if archiveURL.pathExtension == "001" { return false }
+        return format == .zip || format == .sevenZip || (format == .rar && ArchiveToolLocator().rarWriterURL() != nil)
     }
 
     func requiresPassword() throws -> Bool {
@@ -104,7 +107,27 @@ final class ArchiveBrowserService {
         }
     }
 
-    func extract(entries: [ArchiveBrowserEntry], to destination: URL, password: String?) throws {
+    func verify(password: String?) throws {
+        do { try engine.test(archiveURL, password: password) }
+        catch { throw translate(error) }
+    }
+
+    func export(entries: [ArchiveBrowserEntry], path: String, to url: URL, password: String?) throws {
+        let stage = fileManager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fileManager.removeItem(at: stage) }
+        try extract(entries: entries, to: stage, password: password)
+        let source = stage.appendingPathComponent(path)
+        let root = stage.resolvingSymlinksInPath().standardizedFileURL.path + "/"
+        guard !path.isEmpty, source.resolvingSymlinksInPath().standardizedFileURL.path.hasPrefix(root),
+              try source.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else {
+            throw ArchiveEngineError.unsafeEntry(path)
+        }
+        try engine.validateMaterializedTree(at: source)
+        try fileManager.moveItem(at: source, to: url)
+    }
+
+    func extract(entries: [ArchiveBrowserEntry], to destination: URL, password: String?, conflict: ArchiveConflict = .keepBoth,
+                 cancellation: ArchiveCancellationToken? = nil, progress: (@Sendable (Double) -> Void)? = nil) throws {
         guard !entries.isEmpty else { return }
         let stage = fileManager.temporaryDirectory
             .appendingPathComponent("MacAssistantPartialExtraction-\(UUID().uuidString)", isDirectory: true)
@@ -116,8 +139,15 @@ final class ArchiveBrowserService {
                 destinationURL: stage,
                 paths: entries.map { $0.rawPath ?? $0.path },
                 password: password
-            ))
-            try mergeKeepingBoth(from: stage, into: destination)
+            ), cancellation: cancellation, progress: progress)
+            try cancellation?.checkCancellation()
+            for entry in entries {
+                let child = stage.appendingPathComponent(entry.path)
+                guard fileManager.fileExists(atPath: child.path) || (try? fileManager.destinationOfSymbolicLink(atPath: child.path)) != nil else {
+                    throw ArchiveEngineError.noExtractedContent
+                }
+            }
+            try mergeKeepingBoth(from: stage, into: destination, conflict: conflict)
         } catch {
             throw translate(error)
         }
@@ -146,9 +176,12 @@ final class ArchiveBrowserService {
             ))
             defer { if !keepFile { try? fileManager.removeItem(at: tempRoot) } }
             let direct = tempRoot.appendingPathComponent(entry.path)
-            if fileManager.fileExists(atPath: direct.path) { return try read(direct) }
-            if let first = try materializedFiles(in: tempRoot).first { return try read(first) }
-            throw ArchiveBrowserError.previewUnavailable
+            let target: URL
+            if fileManager.fileExists(atPath: direct.path) { target = direct }
+            else if let first = try materializedFiles(in: tempRoot).first { target = first }
+            else { throw ArchiveBrowserError.previewUnavailable }
+            if keepFile { ArchivePreviewCache.mark(target, in: tempRoot) }
+            return try read(target)
         } catch {
             try? fileManager.removeItem(at: tempRoot)
             throw translate(error)
@@ -156,6 +189,7 @@ final class ArchiveBrowserService {
     }
 
     func addItems(_ urls: [URL], password: String?) throws {
+        guard canAddItems else { throw ArchiveBrowserError.unsupportedArchive(title) }
         guard !urls.isEmpty else { return }
         do {
             try engine.add(urls: urls, to: archiveURL, password: password)
@@ -163,6 +197,7 @@ final class ArchiveBrowserService {
     }
 
     func delete(entries: [ArchiveBrowserEntry], password: String?) throws {
+        guard canDeleteItems else { throw ArchiveBrowserError.unsupportedArchive(title) }
         do {
             try engine.delete(paths: entries.map { $0.rawPath ?? $0.path }, from: archiveURL, password: password)
         } catch { throw translate(error) }
@@ -170,6 +205,7 @@ final class ArchiveBrowserService {
 
     @discardableResult
     func cleanMetadata(password: String?) throws -> Int {
+        guard canDeleteItems else { throw ArchiveBrowserError.unsupportedArchive(title) }
         let all: [ArchiveBrowserEntry]
         do { all = try engine.list(archiveURL, password: password).map(browserEntry) }
         catch { throw translate(error) }
@@ -205,7 +241,7 @@ final class ArchiveBrowserService {
         return parts.contains("__MACOSX") || last == ".DS_Store" || last.hasPrefix("._")
     }
 
-    private func mergeKeepingBoth(from source: URL, into destination: URL) throws {
+    private func mergeKeepingBoth(from source: URL, into destination: URL, conflict: ArchiveConflict) throws {
         try fileManager.createDirectory(at: destination, withIntermediateDirectories: true)
         for child in try fileManager.contentsOfDirectory(at: source, includingPropertiesForKeys: [.isDirectoryKey]) {
             let target = destination.appendingPathComponent(child.lastPathComponent)
@@ -216,10 +252,14 @@ final class ArchiveBrowserService {
             let sourceIsDirectory = try child.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true
             var existingDirectory: ObjCBool = false
             let targetIsDirectory = fileManager.fileExists(atPath: target.path, isDirectory: &existingDirectory) && existingDirectory.boolValue
-            if sourceIsDirectory && targetIsDirectory {
-                try mergeKeepingBoth(from: child, into: target)
+            if sourceIsDirectory && targetIsDirectory,
+               try child.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true,
+               try target.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true {
+                try mergeKeepingBoth(from: child, into: target, conflict: conflict)
                 try? fileManager.removeItem(at: child)
             } else {
+                if conflict == .skip { continue }
+                if conflict == .stop { throw CocoaError(.fileWriteFileExists) }
                 try fileManager.moveItem(at: child, to: uniqueURL(in: destination, preferredName: child.lastPathComponent, isDirectory: sourceIsDirectory))
             }
         }

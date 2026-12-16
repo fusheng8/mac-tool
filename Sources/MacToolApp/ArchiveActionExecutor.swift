@@ -38,6 +38,9 @@ struct ArchiveCompressionOptions {
     var compressionLevel: Int
     var password: String?
     var wrapInFolder: Bool
+    var volumeMB: Int = 0
+    var sourcePackage = false
+    var verifyAfterCreation = false
 }
 
 final class ArchiveActionExecutor {
@@ -49,13 +52,13 @@ final class ArchiveActionExecutor {
     }
 
     private let fileManager: FileManager
-    private let progressHandler: ((Progress) -> Void)?
+    private let progressHandler: (@Sendable (Progress) -> Void)?
     private let archivePasswords: [String: String]
     private let engine: ArchiveEngine
     private let cancellation: ArchiveCancellationToken?
 
     init(
-        progressHandler: ((Progress) -> Void)? = nil,
+        progressHandler: (@Sendable (Progress) -> Void)? = nil,
         archivePasswords: [String: String] = [:],
         engine: ArchiveEngine = ArchiveEngine(),
         cancellation: ArchiveCancellationToken? = nil,
@@ -136,15 +139,42 @@ final class ArchiveActionExecutor {
         try cancellation?.checkCancellation()
         let context = try compressionContext(urls: urls, options: options)
         defer { context.cleanup() }
+        let stage = context.destination.deletingLastPathComponent()
+            .appendingPathComponent(".macassistant-" + UUID().uuidString, isDirectory: true)
+        try fileManager.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? fileManager.removeItem(at: stage) }
+        let staged = stage.appendingPathComponent(context.destination.lastPathComponent)
         try engine.create(ArchiveCreationRequest(
             sourceParent: context.parent,
             sourceNames: context.names,
-            destinationURL: context.destination,
+            destinationURL: staged,
             format: options.format,
             compressionLevel: ArchiveConfig.normalizedCompressionLevel(options.compressionLevel),
             password: options.password,
-            stripMacMetadata: options.stripMacMetadata
+            stripMacMetadata: options.stripMacMetadata,
+            volumeMB: options.volumeMB, sourcePackage: options.sourcePackage
         ), cancellation: cancellation, progress: engineProgress(message: "正在压缩"))
+        if options.verifyAfterCreation {
+            try cancellation?.checkCancellation()
+            report(1, 1, "正在校验压缩包")
+            let url = options.volumeMB > 0 ? staged.appendingPathExtension("001") : staged
+            try engine.test(url, password: options.password)
+        }
+        try cancellation?.checkCancellation()
+        let outputs = try fileManager.contentsOfDirectory(at: stage, includingPropertiesForKeys: nil)
+            .sorted { $0.lastPathComponent > $1.lastPathComponent }
+        guard !outputs.isEmpty else { throw ArchiveEngineError.noExtractedContent }
+        var moved: [(URL, URL)] = []
+        do {
+            for source in outputs {
+                let destination = stage.deletingLastPathComponent().appendingPathComponent(source.lastPathComponent)
+                try fileManager.moveItem(at: source, to: destination)
+                moved.append((source, destination))
+            }
+        } catch {
+            for pair in moved.reversed() { try? fileManager.moveItem(at: pair.1, to: pair.0) }
+            throw error
+        }
     }
 
     func compressZip(urls: [URL]) throws { try compressDefault(urls, format: .zip) }
@@ -380,7 +410,7 @@ final class ArchiveActionExecutor {
             let candidate = ext.isEmpty || isDirectory
                 ? directory.appendingPathComponent(numbered, isDirectory: isDirectory)
                 : directory.appendingPathComponent(numbered).appendingPathExtension(ext)
-            if !fileManager.fileExists(atPath: candidate.path) { return candidate }
+            if !fileManager.fileExists(atPath: candidate.path), !fileManager.fileExists(atPath: candidate.path + ".001") { return candidate }
             index += 1
         }
     }
@@ -401,9 +431,9 @@ final class ArchiveActionExecutor {
         progressHandler?(Progress(current: current, total: total, message: message, fractionCompleted: nil))
     }
 
-    private func engineProgress(message: String) -> (Double) -> Void {
-        { [weak self] fraction in
-            self?.progressHandler?(Progress(
+    private func engineProgress(message: String) -> @Sendable (Double) -> Void {
+        { [progressHandler] fraction in
+            progressHandler?(Progress(
                 current: Int((fraction * 100).rounded()),
                 total: 100,
                 message: message,

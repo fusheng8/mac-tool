@@ -50,6 +50,7 @@ private func diskSize(_ bytes: UInt64) -> String {
 }
 
 final class MacOverviewView: NSView {
+    let quickActions = MacTextButton(title: "常用操作  ⌄", role: .plain)
     private let device = DeviceSummary()
     private let chart = ActivityPlotView()
     private let range = MacTextButton(title: "最近 15 分钟  ⌄", role: .plain)
@@ -65,6 +66,8 @@ final class MacOverviewView: NSView {
     override init(frame: NSRect) {
         super.init(frame: frame)
         addSubview(device)
+        addSubview(quickActions)
+        quickActions.translatesAutoresizingMaskIntoConstraints = true
         addSubview(chart)
         addSubview(range)
         addSubview(processes)
@@ -140,6 +143,7 @@ final class MacOverviewView: NSView {
         let top = min(112, max(78, round(h * 0.145)))
         let height = floor((h - top - inset - gap) * 0.56)
         device.frame = NSRect(x: inset + 14, y: 0, width: w - 2 * inset - 28, height: top)
+        quickActions.frame = NSRect(x: device.frame.maxX - 334, y: (top - 32) / 2 - 4, width: 110, height: 32)
         let oldWidth = chart.bounds.width
         chart.frame = NSRect(x: inset, y: top, width: floor((w - 2 * inset - gap) * 0.61), height: height)
         range.frame = NSRect(x: chart.frame.maxX - 135, y: top + 10, width: 126, height: 30)
@@ -267,7 +271,7 @@ private final class DeviceSummary: NSView {
 
     private var status: String {
         switch state {
-        case .nominal: return "运行正常"
+        case .nominal: return "温度正常"
         case .fair: return "温度略高"
         case .serious: return "温度较高"
         case .critical: return "温度过高"
@@ -281,8 +285,8 @@ private final class DeviceSummary: NSView {
             write("正在读取设备信息…", 0, y, 18, .medium, .secondaryLabelColor)
             return
         }
-        write(model, 0, y - 14, 27, .bold, width: w * 0.6)
-        write(specs, 0, y + 17, 16, .regular, .secondaryLabelColor, width: w * 0.63)
+        write(model, 0, y - 14, 27, .bold, width: w - 350)
+        write(specs, 0, y + 17, 16, .regular, .secondaryLabelColor, width: w - 350)
         let color: NSColor = state == .nominal ? .systemGreen : .systemOrange
         let right = battery == nil ? w : w - 116
         pill(NSRect(x: right - 85, y: y - 5, width: 10, height: 10), color)

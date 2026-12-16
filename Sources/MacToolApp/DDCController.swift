@@ -21,7 +21,7 @@ enum DDCError: LocalizedError {
     }
 }
 
-final class DDCController {
+final class DDCController: Sendable {
     func probe(display: DisplaySnapshot) throws -> Int {
         try readVCP(display: display, code: "0x10")
     }

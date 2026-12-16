@@ -9,7 +9,8 @@ struct ActiveProcess {
 }
 
 /// Confined to the system overview queue. A PID may be reused between samples.
-final class ActiveProcessSampler {
+final class ActiveProcessSampler: @unchecked Sendable {
+    private let sampleLock = NSLock()
     private struct Baseline {
         let start: UInt64
         let cpu: UInt64
@@ -19,6 +20,8 @@ final class ActiveProcessSampler {
     private var generation: Int?
 
     func sample(generation: Int, now: TimeInterval) -> [ActiveProcess]? {
+        sampleLock.lock()
+        defer { sampleLock.unlock() }
         let elapsed = now - (lastTime ?? now)
         if generation != self.generation || elapsed > 12 || elapsed <= 0 {
             previous.removeAll()

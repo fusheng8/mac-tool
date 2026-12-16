@@ -2,27 +2,27 @@ import AppKit
 import UniformTypeIdentifiers
 
 final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDataSource, NSOutlineViewDelegate {
-    private enum Column {
+    enum Column {
         static let name = NSUserInterfaceItemIdentifier("name")
         static let size = NSUserInterfaceItemIdentifier("size")
         static let modified = NSUserInterfaceItemIdentifier("modified")
         static let kind = NSUserInterfaceItemIdentifier("kind")
     }
 
-    private enum FilterMode: Int {
+    enum FilterMode: Int {
         case all
         case files
         case folders
     }
 
-    private enum SortMode: Int {
+    enum SortMode: Int {
         case name
         case size
         case modified
         case kind
     }
 
-    private final class Node: NSObject {
+    final class Node: NSObject {
         let name: String
         let path: String
         var entry: ArchiveBrowserEntry?
@@ -39,7 +39,7 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
         }
     }
 
-    private enum PreviewResult {
+    enum PreviewResult {
         case image(NSImage)
         case text(String)
         case fallback
@@ -47,182 +47,39 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
         case failure(String)
     }
 
-    private enum ArchiveOperationResult {
+    enum ArchiveOperationResult {
         case success(String?)
         case passwordRequired
         case failure(Error)
     }
 
-    private final class SidebarRowView: NSTableRowView {
-        override func drawBackground(in dirtyRect: NSRect) {
-            NSColor.clear.setFill()
-            dirtyRect.fill()
-        }
-
-        override func drawSelection(in dirtyRect: NSRect) {
-            guard selectionHighlightStyle != .none else { return }
-            let selectedRect = bounds.insetBy(dx: 2, dy: 3)
-            MacAssistantUI.Color.sidebarSelected.setFill()
-            NSBezierPath(roundedRect: selectedRect, xRadius: 7, yRadius: 7).fill()
-        }
-    }
-
-    private final class ArchiveToolbarButton: NSControl {
-        private let iconView = NSImageView()
-        private let titleLabel = NSTextField(labelWithString: "")
-        private var tintColor: NSColor = MacAssistantUI.Color.accent
-        private var isPressed = false
-
-        override var isEnabled: Bool {
-            didSet { updateAppearance() }
-        }
-
-        override init(frame frameRect: NSRect) {
-            super.init(frame: frameRect)
-            setup()
-        }
-
-        required init?(coder: NSCoder) {
-            super.init(coder: coder)
-            setup()
-        }
-
-        func configure(title: String, image: NSImage, tint: NSColor) {
-            setAccessibilityLabel(title)
-            titleLabel.stringValue = title
-            titleLabel.isHidden = title.isEmpty
-            iconView.image = image
-            tintColor = tint
-            toolTip = title.isEmpty ? nil : title
-            updateAppearance()
-        }
-
-        func setTitle(_ title: String) {
-            setAccessibilityLabel(title)
-            titleLabel.stringValue = title
-            titleLabel.isHidden = title.isEmpty
-            toolTip = title.isEmpty ? toolTip : title
-        }
-
-        func setImage(_ image: NSImage) {
-            iconView.image = image
-        }
-
-        func setTint(_ tint: NSColor) {
-            tintColor = tint
-            updateAppearance()
-        }
-
-        override var acceptsFirstResponder: Bool { isEnabled }
-
-        override func keyDown(with event: NSEvent) {
-            guard isEnabled, [36, 49, 76].contains(event.keyCode) else { return super.keyDown(with: event) }
-            sendAction(action, to: target)
-        }
-
-        override func mouseDown(with event: NSEvent) {
-            guard isEnabled else { return }
-            setPressed(true)
-            MacMotion.pulse(self, scale: 0.96)
-
-            var shouldSendAction = true
-            while let nextEvent = window?.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) {
-                let point = convert(nextEvent.locationInWindow, from: nil)
-                let isInside = bounds.contains(point)
-                if nextEvent.type == .leftMouseDragged {
-                    setPressed(isInside)
-                } else {
-                    shouldSendAction = isInside
-                    break
-                }
-            }
-
-            setPressed(false)
-            if shouldSendAction {
-                sendAction(action, to: target)
-            }
-        }
-
-        private func setup() {
-            wantsLayer = true
-            layer?.cornerRadius = 17
-            focusRingType = .exterior
-            setAccessibilityElement(true)
-            setAccessibilityRole(.button)
-
-            iconView.imageScaling = .scaleProportionallyDown
-            iconView.translatesAutoresizingMaskIntoConstraints = false
-
-            titleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
-            titleLabel.alignment = .center
-            titleLabel.lineBreakMode = .byTruncatingTail
-            titleLabel.translatesAutoresizingMaskIntoConstraints = false
-
-            let contentStack = NSStackView(views: [iconView, titleLabel])
-            contentStack.orientation = .horizontal
-            contentStack.alignment = .centerY
-            contentStack.spacing = 6
-            contentStack.translatesAutoresizingMaskIntoConstraints = false
-
-            addSubview(contentStack)
-            NSLayoutConstraint.activate([
-                iconView.widthAnchor.constraint(equalToConstant: 16),
-                iconView.heightAnchor.constraint(equalToConstant: 16),
-
-                contentStack.centerXAnchor.constraint(equalTo: centerXAnchor),
-                contentStack.centerYAnchor.constraint(equalTo: centerYAnchor),
-                contentStack.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 8),
-                contentStack.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -8)
-            ])
-
-            updateAppearance()
-        }
-
-        private func setPressed(_ pressed: Bool) {
-            guard isPressed != pressed else { return }
-            isPressed = pressed
-            updateAppearance()
-        }
-
-        override func viewDidChangeEffectiveAppearance() {
-            super.viewDidChangeEffectiveAppearance()
-            effectiveAppearance.performAsCurrentDrawingAppearance { updateAppearance() }
-        }
-
-        private func updateAppearance() {
-            layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(isPressed ? 0.12 : 0).cgColor
-            let color: NSColor = tintColor == .systemRed ? .systemRed : .labelColor
-            iconView.contentTintColor = isEnabled ? color : .disabledControlTextColor
-            titleLabel.textColor = isEnabled ? color : .disabledControlTextColor
-        }
-    }
-
-    private let service: ArchiveBrowserService
-    private let archiveURL: URL
+    let service: ArchiveBrowserService
+    let archiveURL: URL
     private let entryLoadQueue = DispatchQueue(label: "com.fusheng.mac-tool.archive-browser.entries", qos: .userInitiated)
-    private let previewQueue = DispatchQueue(label: "com.fusheng.mac-tool.archive-browser.preview", qos: .utility)
-    private let operationQueue = DispatchQueue(label: "com.fusheng.mac-tool.archive-browser.operation", qos: .userInitiated)
-    private var entries: [ArchiveBrowserEntry] = []
-    private var rootNodes: [Node] = []
-    private var visibleNodes: [Node] = []
-    private var mayRequirePassword = false
+    let previewQueue = DispatchQueue(label: "com.fusheng.mac-tool.archive-browser.preview", qos: .utility)
+    let operationQueue = DispatchQueue(label: "com.fusheng.mac-tool.archive-browser.operation", qos: .userInitiated)
+    var entries: [ArchiveBrowserEntry] = []
+    var rootNodes: [Node] = []
+    var visibleNodes: [Node] = []
+    var mayRequirePassword = false
     private var archivePassword: String?
-    private var filterMode: FilterMode = .all
-    private var sortMode: SortMode = .name
-    private var searchQuery = ""
-    private var isExpanded = false
-    private var sidebarRootNode: Node?
-    private var selectedDirectoryPath: String?
+    var filterMode: FilterMode = .all
+    var sortMode: SortMode = .name
+    var conflictPolicy = ArchiveConflict.keepBoth
+    var searchQuery = ""
+    var isExpanded = false
+    var sidebarRootNode: Node?
+    var selectedDirectoryPath: String?
     private var entryLoadGeneration = 0
-    private var previewGeneration = 0
-    private var isLoadingEntries = false
-    private var isArchiveOperationRunning = false
+    var previewGeneration = 0
+    var isLoadingEntries = false
+    var isArchiveOperationRunning = false
 
-    private let outlineView = MacActionOutlineView()
-    private let openButton = MacTextButton(title: "打开", role: .link)
-    private let sidebarOutlineView = NSOutlineView()
-    private let statusLabel = NSTextField(labelWithString: "")
-    private let addButton = ArchiveToolbarButton()
+    let outlineView = MacActionOutlineView()
+    let openButton = MacTextButton(title: "打开", role: .link)
+    let sidebarOutlineView = NSOutlineView()
+    let statusLabel = NSTextField(labelWithString: "")
+    let addButton = ArchiveToolbarButton()
     private let addLabel = NSTextField(labelWithString: "增加")
     private let extractButton = ArchiveToolbarButton()
     private let extractLabel = NSTextField(labelWithString: "提取")
@@ -230,21 +87,21 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
     private let deleteLabel = NSTextField(labelWithString: "删除")
     private let cleanButton = ArchiveToolbarButton()
     private let cleanLabel = NSTextField(labelWithString: "清理")
-    private let expandButton = ArchiveToolbarButton()
-    private let expandLabel = NSTextField(labelWithString: "全部展开")
-    private let filterPopup = MacSelectControl()
-    private let sortPopup = MacSelectControl()
-    private let searchField = MacSearchField()
-    private let previewImageView = NSImageView()
-    private let previewTextView = NSTextView()
-    private let previewTextScrollView = NSScrollView()
-    private let previewTitleLabel = NSTextField(labelWithString: "选择文件查看详情")
-    private let previewSubtitleLabel = NSTextField(wrappingLabelWithString: "左侧选择目录，中央选择文件后，这里会显示缩略图和属性。")
-    private let previewSizeValue = NSTextField(labelWithString: "--")
-    private let previewPathValue = NSTextField(labelWithString: "--")
-    private let previewKindValue = NSTextField(labelWithString: "--")
-    private let previewModifiedValue = NSTextField(labelWithString: "--")
-    private var compactRows = false
+    let expandButton = ArchiveToolbarButton()
+    let expandLabel = NSTextField(labelWithString: "全部展开")
+    let filterPopup = MacSelectControl()
+    let sortPopup = MacSelectControl()
+    let searchField = MacSearchField()
+    let previewImageView = NSImageView()
+    let previewTextView = NSTextView()
+    let previewTextScrollView = NSScrollView()
+    let previewTitleLabel = NSTextField(labelWithString: "选择文件查看详情")
+    let previewSubtitleLabel = NSTextField(wrappingLabelWithString: "左侧选择目录，中央选择文件后，这里会显示缩略图和属性。")
+    let previewSizeValue = NSTextField(labelWithString: "--")
+    let previewPathValue = NSTextField(labelWithString: "--")
+    let previewKindValue = NSTextField(labelWithString: "--")
+    let previewModifiedValue = NSTextField(labelWithString: "--")
+    var compactRows = false
 
     init(archiveURL: URL, password: String? = nil) throws {
         self.service = try ArchiveBrowserService(archiveURL: archiveURL)
@@ -399,7 +256,7 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
         sortPopup.action = #selector(sortChanged)
         sortPopup.translatesAutoresizingMaskIntoConstraints = false
 
-        searchField.placeholder = "搜索文件"
+        searchField.placeholder = "搜索文件名或路径"
         searchField.onChange = { [weak self] _ in self?.searchChanged() }
         searchField.translatesAutoresizingMaskIntoConstraints = false
         searchField.widthAnchor.constraint(equalToConstant: 180).isActive = true
@@ -411,7 +268,10 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
             button.toolTip = label
             button.setAccessibilityLabel(label)
         }
-        let utilityStack = NSStackView(views: [viewButton, settingsButton, aboutButton])
+        let verify = smallToolbarIcon("checkmark.shield", action: #selector(verifyArchive))
+        verify.toolTip = "校验压缩包完整性"
+        verify.setAccessibilityLabel(verify.toolTip)
+        let utilityStack = NSStackView(views: [verify, viewButton, settingsButton, aboutButton])
         utilityStack.spacing = 2
         let utilities = MacGlassSurface(utilityStack, placement: .action)
         let filters = NSStackView(views: [filterPopup, sortPopup, searchField])
@@ -812,7 +672,7 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
         return footer
     }
 
-    private func reload(successMessage: String? = nil) {
+    func reload(successMessage: String? = nil) {
         entryLoadGeneration += 1
         let generation = entryLoadGeneration
         let password = password
@@ -877,199 +737,6 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
             reload(successMessage: successMessage)
         case .failure(let error):
             statusLabel.stringValue = error.localizedDescription
-        }
-    }
-
-    private func buildTree(from entries: [ArchiveBrowserEntry], sortMode: SortMode? = nil) -> [Node] {
-        let root = Node(name: "", path: "")
-        var directories: [String: Node] = ["": root]
-
-        let sortMode = sortMode ?? self.sortMode
-        for entry in entries.sorted(by: { compareEntries($0, $1, sortMode: sortMode) }) {
-            let normalized = entry.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            guard !normalized.isEmpty else { continue }
-            let components = normalized.split(separator: "/").map(String.init)
-            var current = root
-            var currentPath = ""
-
-            for (index, component) in components.enumerated() {
-                currentPath = currentPath.isEmpty ? component : "\(currentPath)/\(component)"
-                let isLast = index == components.count - 1
-                if isLast {
-                    let node = directories[currentPath] ?? Node(name: component, path: currentPath, entry: entry)
-                    node.entry = entry
-                    if !current.children.contains(where: { $0 === node }) {
-                        current.children.append(node)
-                    }
-                    if entry.isDirectory {
-                        directories[currentPath] = node
-                    }
-                } else {
-                    let node = directories[currentPath] ?? Node(name: component, path: currentPath)
-                    directories[currentPath] = node
-                    if !current.children.contains(where: { $0 === node }) {
-                        current.children.append(node)
-                    }
-                    current = node
-                }
-            }
-        }
-
-        return sortedNodes(root.children, sortMode: sortMode)
-    }
-
-    private func sortedNodes(_ nodes: [Node], sortMode: SortMode? = nil) -> [Node] {
-        let sortMode = sortMode ?? self.sortMode
-        return nodes.sorted(by: { compareNodes($0, $1, sortMode: sortMode) }).map { node in
-            node.children = sortedNodes(node.children, sortMode: sortMode)
-            return node
-        }
-    }
-
-    private func applyFilter() {
-        guard !isLoadingEntries else {
-            return
-        }
-        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !query.isEmpty {
-            visibleNodes = entriesForSelectedDirectory()
-                .filter { entryMatchesFilter($0) }
-                .filter { $0.path.localizedCaseInsensitiveContains(query) || $0.displayName.localizedCaseInsensitiveContains(query) }
-                .sorted(by: compareEntries)
-                .map { Node(name: $0.displayName, path: $0.path, entry: $0) }
-        } else {
-            let scopedNodes = sortedNodes(nodesForSelectedDirectory())
-            switch filterMode {
-            case .all:
-                visibleNodes = scopedNodes
-            case .files:
-                visibleNodes = entriesForSelectedDirectory()
-                    .filter { !$0.isDirectory }
-                    .sorted(by: compareEntries)
-                    .map { Node(name: $0.displayName, path: $0.path, entry: $0) }
-            case .folders:
-                visibleNodes = flattenedDirectories(in: scopedNodes).sorted(by: compareNodes)
-            }
-        }
-        outlineView.reloadData()
-        if isExpanded {
-            expandAll()
-        }
-        updateSelectionState()
-    }
-
-    private func entryMatchesFilter(_ entry: ArchiveBrowserEntry) -> Bool {
-        switch filterMode {
-        case .all:
-            return true
-        case .files:
-            return !entry.isDirectory
-        case .folders:
-            return entry.isDirectory
-        }
-    }
-
-    private func refreshSidebar() {
-        if let selectedDirectoryPath, !selectedDirectoryPath.isEmpty, node(forPath: selectedDirectoryPath, in: rootNodes) == nil {
-            self.selectedDirectoryPath = nil
-        }
-
-        let root = Node(name: archiveURL.lastPathComponent, path: "")
-        root.children = rootNodes
-        sidebarRootNode = root
-        sidebarOutlineView.reloadData()
-        sidebarOutlineView.expandItem(root)
-
-        let selectedNode: Node? = {
-            guard let selectedDirectoryPath, !selectedDirectoryPath.isEmpty else { return root }
-            return node(forPath: selectedDirectoryPath, in: rootNodes) ?? root
-        }()
-        if let selectedNode {
-            let row = sidebarOutlineView.row(forItem: selectedNode)
-            if row >= 0 {
-                sidebarOutlineView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
-            }
-        }
-    }
-
-    private func nodesForSelectedDirectory() -> [Node] {
-        guard let selectedDirectoryPath, !selectedDirectoryPath.isEmpty else {
-            return rootNodes
-        }
-        return node(forPath: selectedDirectoryPath, in: rootNodes)?.children ?? []
-    }
-
-    private func entriesForSelectedDirectory() -> [ArchiveBrowserEntry] {
-        guard let selectedDirectoryPath, !selectedDirectoryPath.isEmpty else {
-            return entries
-        }
-        let prefix = selectedDirectoryPath.hasSuffix("/") ? selectedDirectoryPath : "\(selectedDirectoryPath)/"
-        return entries.filter { $0.path.hasPrefix(prefix) }
-    }
-
-    private func directoryChildren(of node: Node) -> [Node] {
-        node.children.filter(\.isDirectory)
-    }
-
-    private func node(forPath path: String, in nodes: [Node]) -> Node? {
-        for node in nodes {
-            if node.path == path {
-                return node
-            }
-            if let found = self.node(forPath: path, in: node.children) {
-                return found
-            }
-        }
-        return nil
-    }
-
-    private func flattenedDirectories(in nodes: [Node]) -> [Node] {
-        var result: [Node] = []
-        for node in nodes {
-            if node.isDirectory {
-                result.append(Node(name: node.name, path: node.path, entry: node.entry))
-                result += flattenedDirectories(in: node.children)
-            }
-        }
-        return result
-    }
-
-    private func compareNodes(_ left: Node, _ right: Node) -> Bool {
-        compareNodes(left, right, sortMode: sortMode)
-    }
-
-    private func compareNodes(_ left: Node, _ right: Node, sortMode: SortMode) -> Bool {
-        if left.isDirectory != right.isDirectory {
-            return left.isDirectory && !right.isDirectory
-        }
-        if let leftEntry = left.entry, let rightEntry = right.entry {
-            return compareEntries(leftEntry, rightEntry, sortMode: sortMode)
-        }
-        return left.name.localizedStandardCompare(right.name) == .orderedAscending
-    }
-
-    private func compareEntries(_ left: ArchiveBrowserEntry, _ right: ArchiveBrowserEntry) -> Bool {
-        compareEntries(left, right, sortMode: sortMode)
-    }
-
-    private func compareEntries(_ left: ArchiveBrowserEntry, _ right: ArchiveBrowserEntry, sortMode: SortMode) -> Bool {
-        if left.isDirectory != right.isDirectory {
-            return left.isDirectory && !right.isDirectory
-        }
-        switch sortMode {
-        case .name:
-            return left.path.localizedStandardCompare(right.path) == .orderedAscending
-        case .size:
-            return (left.size ?? -1, left.path) < (right.size ?? -1, right.path)
-        case .modified:
-            return (left.modifiedAt ?? .distantPast, left.path) < (right.modifiedAt ?? .distantPast, right.path)
-        case .kind:
-            let leftKind = kindTitle(for: left)
-            let rightKind = kindTitle(for: right)
-            if leftKind != rightKind {
-                return leftKind.localizedStandardCompare(rightKind) == .orderedAscending
-            }
-            return left.path.localizedStandardCompare(right.path) == .orderedAscending
         }
     }
 
@@ -1185,523 +852,21 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
         return cell
     }
 
-    private func updateInspector() {
-        let nodes = selectedNodes()
-        MacMotion.replaceContent(previewTitleLabel)
-        openButton.isEnabled = nodes.count == 1
-        if let node = nodes.first, node.isDirectory {
-            openButton.title = outlineView.isItemExpanded(node) ? "折叠" : "展开"
-        } else { openButton.title = "打开" }
-        if nodes.isEmpty {
-            updatePreviewPlaceholder()
-            return
-        }
-        if nodes.count > 1 {
-            updatePreviewForMultipleSelection(nodes)
-            return
-        }
-        updatePreview(for: nodes[0])
-    }
-
-    private func updatePreviewPlaceholder() {
-        showPreviewImage(configuredSymbol(named: "archivebox.fill", pointSize: 64, weight: .regular), tint: MacAssistantUI.Color.accent)
-        previewImageView.contentTintColor = MacAssistantUI.Color.accent
-        previewTitleLabel.stringValue = "选择文件查看详情"
-        previewSubtitleLabel.stringValue = "左侧选择目录，中央选择文件后，这里会显示缩略图和属性。"
-        previewSizeValue.stringValue = "--"
-        previewPathValue.stringValue = selectedDirectoryPath ?? archiveURL.lastPathComponent
-        previewKindValue.stringValue = service.formatTitle + " 归档"
-        previewModifiedValue.stringValue = "--"
-    }
-
-    private func updatePreviewForMultipleSelection(_ nodes: [Node]) {
-        let selected = selectedEntries()
-        let totalSize = selected.compactMap(\.size).reduce(Int64(0), +)
-        showPreviewImage(configuredSymbol(named: "checklist", pointSize: 64, weight: .regular), tint: MacAssistantUI.Color.green)
-        previewTitleLabel.stringValue = "已选中 \(nodes.count) 项"
-        previewSubtitleLabel.stringValue = "可以批量提取或删除所选文件；选中文件夹时会包含其中的所有文件。"
-        previewSizeValue.stringValue = selected.isEmpty ? "--" : ByteCountFormatter.string(fromByteCount: totalSize, countStyle: .file)
-        previewPathValue.stringValue = selectedDirectoryPath ?? archiveURL.lastPathComponent
-        previewKindValue.stringValue = "\(selected.count) 个文件"
-        previewModifiedValue.stringValue = "--"
-    }
-
-    private func updatePreview(for node: Node) {
-        previewGeneration += 1
-        let containedFiles = fileEntries(containedIn: node)
-        let totalSize = containedFiles.compactMap(\.size).reduce(Int64(0), +)
-        previewTitleLabel.stringValue = node.name
-        previewSubtitleLabel.stringValue = node.isDirectory
-            ? "文件夹包含 \(containedFiles.count) 个文件，点击右上角按钮展开或折叠。"
-            : "按回车键临时解压并打开，也可以拖到 Finder。"
-        previewSizeValue.stringValue = node.isDirectory
-            ? (containedFiles.isEmpty ? "--" : ByteCountFormatter.string(fromByteCount: totalSize, countStyle: .file))
-            : text(for: node, column: Column.size)
-        previewPathValue.stringValue = node.path.isEmpty ? archiveURL.lastPathComponent : node.path
-        previewKindValue.stringValue = kindTitle(for: node)
-        previewModifiedValue.stringValue = text(for: node, column: Column.modified).isEmpty ? "--" : text(for: node, column: Column.modified)
-
-        if node.isDirectory {
-            showPreviewImage(configuredSymbol(named: "folder.fill", pointSize: 70, weight: .regular), tint: MacAssistantUI.Color.amber)
-            return
-        }
-
-        guard let entry = node.entry else {
-            previewSubtitleLabel.stringValue = "点击「打开」临时解压并使用默认应用打开。"
-            showPreviewImage(icon(for: node), tint: nil)
-            return
-        }
-
-        guard isImageEntry(entry) || isTextEntry(entry) else {
-            previewSubtitleLabel.stringValue = "点击「打开」临时解压并使用默认应用打开。"
-            showPreviewImage(icon(for: node), tint: nil)
-            return
-        }
-
-        let generation = previewGeneration
-        let password = password
-        previewSubtitleLabel.stringValue = "正在生成预览..."
-        showPreviewImage(icon(for: node), tint: nil)
-        previewQueue.async { [weak self] in
-            guard let self else { return }
-            let result = self.makePreviewResult(entry: entry, password: password)
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.previewGeneration == generation else { return }
-                self.applyPreviewResult(result)
-            }
-        }
-    }
-
-    private func makePreviewResult(entry: ArchiveBrowserEntry, password: String?) -> PreviewResult {
-        do {
-            return try service.withPreviewFile(entry: entry, password: password) { url in
-                if isImageEntry(entry), let image = NSImage(data: try Data(contentsOf: url)) {
-                    return .image(image)
-                }
-                if isTextEntry(entry) { return .text(try textPreview(from: url)) }
-                return .fallback
-            }
-        } catch ArchiveBrowserError.passwordRequired {
-            return .passwordRequired
-        } catch {
-            return .failure(error.localizedDescription)
-        }
-    }
-
-    private func applyPreviewResult(_ result: PreviewResult) {
-        switch result {
-        case .image(let image):
-            showPreviewImage(image, tint: nil)
-            previewSubtitleLabel.stringValue = "已显示图片预览，点击「打开」查看完整文件。"
-        case .text(let preview):
-            showPreviewText(preview)
-            previewSubtitleLabel.stringValue = preview.isEmpty
-                ? "文本文件为空，按回车键用默认应用打开。"
-                : "已显示文本预览，点击「打开」查看完整文件。"
-        case .fallback:
-            previewSubtitleLabel.stringValue = "点击「打开」临时解压并使用默认应用打开。"
-        case .passwordRequired:
-            previewSubtitleLabel.stringValue = "该文件需要密码，执行打开或解压时会提示输入。"
-        case .failure(let message):
-            previewSubtitleLabel.stringValue = message
-        }
-    }
-
-    private func showPreviewImage(_ image: NSImage, tint: NSColor?) {
-        previewTextScrollView.isHidden = true
-        previewImageView.isHidden = false
-        previewImageView.image = image
-        MacMotion.appear(previewImageView, y: 4, duration: 0.15)
-        previewImageView.contentTintColor = tint
-        previewTextView.string = ""
-    }
-
-    private func showPreviewText(_ text: String) {
-        previewImageView.isHidden = true
-        previewTextScrollView.isHidden = false
-        previewTextView.string = text
-        MacMotion.appear(previewTextScrollView, y: 4, duration: 0.15)
-    }
-
-    private func fileEntries(containedIn node: Node) -> [ArchiveBrowserEntry] {
-        if let entry = node.entry, !entry.isDirectory {
-            return [entry]
-        }
-        let prefix = node.path.hasSuffix("/") ? node.path : "\(node.path)/"
-        return entries.filter { !$0.isDirectory && $0.path.hasPrefix(prefix) }
-    }
-
-    private func isImageEntry(_ entry: ArchiveBrowserEntry) -> Bool {
-        let ext = URL(fileURLWithPath: entry.displayName).pathExtension
-        guard let type = UTType(filenameExtension: ext) else { return false }
-        return type.conforms(to: .image)
-    }
-
-    private func isTextEntry(_ entry: ArchiveBrowserEntry) -> Bool {
-        let ext = URL(fileURLWithPath: entry.displayName).pathExtension
-        guard let type = UTType(filenameExtension: ext) else {
-            return ["txt", "md", "json", "xml", "csv", "log", "yaml", "yml", "swift", "js", "ts", "html", "css"].contains(ext.lowercased())
-        }
-        return type.conforms(to: .plainText)
-            || type.conforms(to: .sourceCode)
-            || type.conforms(to: .json)
-            || type.conforms(to: .xml)
-            || type.conforms(to: .commaSeparatedText)
-    }
-
-    private func textPreview(from url: URL) throws -> String {
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
-        let limit = 200_000
-        let data = try handle.read(upToCount: limit + 1) ?? Data()
-        let sample = data.prefix(limit)
-        let text = String(data: sample, encoding: .utf8)
-            ?? String(data: sample, encoding: .utf16)
-            ?? String(data: sample, encoding: .isoLatin1)
-            ?? ""
-        return data.count > limit ? "\(text)\n\n...（仅显示前 \(ByteCountFormatter.string(fromByteCount: Int64(limit), countStyle: .file))）" : text
-    }
-
-    func outlineView(_ outlineView: NSOutlineView, pasteboardWriterForItem item: Any) -> NSPasteboardWriting? {
-        guard outlineView === self.outlineView else { return nil }
-        guard let node = item as? Node, let entry = firstFileEntry(for: node) else { return nil }
-        do {
-            let url = try service.extractForPreview(entry: entry, password: password)
-            return url as NSURL
-        } catch {
-            statusLabel.stringValue = error.localizedDescription
-            return nil
-        }
-    }
-
-    func outlineView(
-        _ outlineView: NSOutlineView,
-        validateDrop info: NSDraggingInfo,
-        proposedItem item: Any?,
-        proposedChildIndex index: Int
-    ) -> NSDragOperation {
-        guard outlineView === self.outlineView, service.canAddItems, !fileURLs(from: info).isEmpty else {
-            return []
-        }
-        return .copy
-    }
-
-    func outlineView(
-        _ outlineView: NSOutlineView,
-        acceptDrop info: NSDraggingInfo,
-        item: Any?,
-        childIndex index: Int
-    ) -> Bool {
-        guard outlineView === self.outlineView else { return false }
-        let urls = fileURLs(from: info)
-        guard !urls.isEmpty else { return false }
-        performArchiveMutation(successMessage: "已添加 \(urls.count) 项") { [service] password in
-            try service.addItems(urls, password: password)
-            return nil
-        }
-        return true
-    }
-
-    private func fileURLs(from draggingInfo: NSDraggingInfo) -> [URL] {
-        let pasteboard = draggingInfo.draggingPasteboard
-        let options: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
-        let objects = pasteboard.readObjects(forClasses: [NSURL.self], options: options) as? [NSURL] ?? []
-        return objects.compactMap { $0 as URL }
-    }
-
-    @objc private func extractSelected() {
-        let selected = selectedEntries()
-        guard !selected.isEmpty else { return }
-        chooseDestination { [weak self] destination in
-            self?.extract(entries: selected, to: destination)
-        }
-    }
-
-    @objc private func extractAll() {
-        let allFiles = entries.filter { !$0.isDirectory }
-        guard !allFiles.isEmpty else { return }
-        chooseDestination { [weak self] destination in
-            self?.extract(entries: allFiles, to: destination)
-        }
-    }
-
-    @objc private func openSelected() {
-        guard let node = selectedNodes().first else { return }
-        if node.isDirectory {
-            if outlineView.isItemExpanded(node) {
-                outlineView.collapseItem(node)
-            } else {
-                outlineView.expandItem(node)
-            }
-            updateInspector()
-            return
-        }
-        guard let entry = node.entry, !entry.isDirectory else { return }
-        let password = password
-        statusLabel.stringValue = "正在临时解压并打开..."
-        operationQueue.async { [weak self] in
-            guard let self else { return }
-            let result: Result<URL, Error> = Result {
-                try self.service.extractForPreview(entry: entry, password: password)
-            }
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                switch result {
-                case .success(let url):
-                    NSWorkspace.shared.open(url)
-                    self.statusLabel.stringValue = "已打开 \(entry.displayName)"
-                case .failure(ArchiveBrowserError.passwordRequired):
-                    guard self.requestPassword() else { return }
-                    self.openSelected()
-                case .failure(let error):
-                    self.statusLabel.stringValue = error.localizedDescription
-                }
-            }
-        }
-    }
-
-    @objc private func toggleExpandAll() {
-        isExpanded.toggle()
-        if isExpanded {
-            expandAll()
-            setToolbarButtonSymbol(expandButton, named: "chevron.down", pointSize: 14, weight: .semibold)
-            expandLabel.stringValue = "全部折叠"
-        } else {
-            outlineView.collapseItem(nil, collapseChildren: true)
-            setToolbarButtonSymbol(expandButton, named: "chevron.right", pointSize: 14, weight: .semibold)
-            expandLabel.stringValue = "全部展开"
-        }
-    }
-
-    @objc private func filterChanged() {
-        filterMode = FilterMode(rawValue: filterPopup.selectedIndex) ?? .all
-        applyFilter()
-    }
-
-    @objc private func sortChanged() {
-        sortMode = SortMode(rawValue: sortPopup.selectedIndex) ?? .name
-        guard !isLoadingEntries else { return }
-        rootNodes = buildTree(from: entries)
-        refreshSidebar()
-        applyFilter()
-    }
-
-    @objc private func searchChanged() {
-        searchQuery = searchField.text
-        applyFilter()
-    }
-
-    @objc private func addItems() {
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = true
-        panel.allowsMultipleSelection = true
-        panel.canCreateDirectories = false
-        panel.prompt = "添加"
-        panel.beginSheetModal(for: window!) { [weak self] response in
-            guard response == .OK, let self else { return }
-            let urls = panel.urls
-            self.performArchiveMutation(successMessage: "已添加 \(urls.count) 项") { [service = self.service] password in
-                try service.addItems(urls, password: password)
-                return nil
-            }
-        }
-    }
-
-    @objc private func deleteItems() {
-        let selected = selectedEntries()
-        guard !selected.isEmpty else { return }
-        confirm(
-            title: "删除所选内容？",
-            message: "将从压缩包中删除 \(selected.count) 个文件，此操作会直接修改压缩包。"
-        ) { [weak self] in
-            guard let self else { return }
-            self.performArchiveMutation(successMessage: "已删除 \(selected.count) 个文件") { [service = self.service] password in
-                try service.delete(entries: selected, password: password)
-                return nil
-            }
-        }
-    }
-
-    @objc private func cleanItems() {
-        performArchiveMutation(successMessage: nil) { [service] password in
-            let count = try service.cleanMetadata(password: password)
-            return count == 0 ? "没有需要清理的系统元数据" : "已清理 \(count) 个系统元数据项"
-        }
-    }
-
-    @objc private func toggleListDensity() {
-        compactRows.toggle()
-        outlineView.rowHeight = compactRows ? 24 : 32
-        statusLabel.stringValue = compactRows ? "已切换为紧凑列表" : "已切换为舒展列表"
-    }
-
-    @objc private func openArchiveSettings() {
-        if let url = URL(string: "macassistant://open?page=archive") {
-            NSWorkspace.shared.open(url)
-        }
-    }
-
-    @objc private func showArchiveInfo() {
-        let fileCount = entries.filter { !$0.isDirectory }.count
-        let folderCount = flattenedDirectories(in: rootNodes).count
-        let sizeText = archiveFileSize().map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? "--"
-        showInfo(
-            title: "压缩包信息",
-            message: """
-            路径：\(archiveURL.path)
-            大小：\(sizeText)
-            文件：\(fileCount) 个
-            文件夹：\(folderCount) 个
-            加密：\(mayRequirePassword ? "是" : "否")
-            """
-        )
-    }
-
-    private func chooseDestination(_ completion: @escaping (URL) -> Void) {
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.canCreateDirectories = true
-        panel.prompt = "解压到这里"
-        panel.beginSheetModal(for: window!) { response in
-            guard response == .OK, let destination = panel.url else { return }
-            completion(destination)
-        }
-    }
-
-    private func extract(entries: [ArchiveBrowserEntry], to destination: URL) {
-        guard !isArchiveOperationRunning else { return }
-        isArchiveOperationRunning = true
-        let password = password
-        statusLabel.stringValue = "正在解压 \(entries.count) 个文件..."
-        operationQueue.async { [weak self] in
-            guard let self else { return }
-            let result: Result<Void, Error> = Result {
-                try self.service.extract(entries: entries, to: destination, password: password)
-            }
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.isArchiveOperationRunning = false
-                switch result {
-                case .success:
-                    self.statusLabel.stringValue = "已解压 \(entries.count) 个文件"
-                case .failure(ArchiveBrowserError.passwordRequired):
-                    guard self.requestPassword() else { return }
-                    self.extract(entries: entries, to: destination)
-                case .failure(let error):
-                    self.statusLabel.stringValue = error.localizedDescription
-                }
-            }
-        }
-    }
-
-    private func performArchiveMutation(successMessage: String?, operation: @escaping (String?) throws -> String?) {
-        guard !isArchiveOperationRunning else { return }
-        isArchiveOperationRunning = true
-        let password = password
-        statusLabel.stringValue = "正在修改压缩包..."
-        operationQueue.async { [weak self] in
-            guard let self else { return }
-            let result: ArchiveOperationResult
-            do {
-                let operationMessage = try operation(password)
-                result = .success(operationMessage ?? successMessage)
-            } catch ArchiveBrowserError.passwordRequired {
-                result = .passwordRequired
-            } catch {
-                result = .failure(error)
-            }
-
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.isArchiveOperationRunning = false
-                switch result {
-                case .success(let message):
-                    self.reload(successMessage: message)
-                case .passwordRequired:
-                    guard self.requestPassword() else { return }
-                    self.performArchiveMutation(successMessage: successMessage, operation: operation)
-                case .failure(let error):
-                    self.showError(error)
-                }
-            }
-        }
-    }
-
-    private func confirm(title: String, message: String, confirmed: @escaping () -> Void) {
-        let alert = NSAlert()
-        alert.messageText = title
-        alert.informativeText = message
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: "删除")
-        alert.addButton(withTitle: "取消")
-        alert.beginSheetModal(for: window!) { response in
-            if response == .alertFirstButtonReturn {
-                confirmed()
-            }
-        }
-    }
-
-    private func showError(_ error: Error) {
-        statusLabel.stringValue = error.localizedDescription
-        let alert = NSAlert()
-        alert.messageText = "压缩包操作失败"
-        alert.informativeText = error.localizedDescription
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: "好")
-        if let window {
-            alert.beginSheetModal(for: window)
-        } else {
-            alert.runModal()
-        }
-    }
-
-    private func showInfo(title: String, message: String) {
-        let alert = NSAlert()
-        alert.messageText = title
-        alert.informativeText = message
-        alert.alertStyle = .informational
-        alert.addButton(withTitle: "好")
-        if let window {
-            alert.beginSheetModal(for: window)
-        } else {
-            alert.runModal()
-        }
-    }
-
-    private func selectedNodes() -> [Node] {
+    func selectedNodes() -> [Node] {
         outlineView.selectedRowIndexes.compactMap { row in
             outlineView.item(atRow: row) as? Node
         }
     }
 
-    private func selectedEntries() -> [ArchiveBrowserEntry] {
-        var result: [ArchiveBrowserEntry] = []
-        for node in selectedNodes() {
-            if node.isDirectory {
-                let prefix = node.path.hasSuffix("/") ? node.path : "\(node.path)/"
-                result += entries.filter { !$0.isDirectory && $0.path.hasPrefix(prefix) }
-            } else if let entry = node.entry, !entry.isDirectory {
-                result.append(entry)
-            }
-        }
-        return Array(Set(result)).sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+    func selectedEntries() -> [ArchiveBrowserEntry] {
+        ArchiveBrowserEntry.selection(entries, under: Set(selectedNodes().map(\.path)))
     }
 
-    private func firstFileEntry(for node: Node) -> ArchiveBrowserEntry? {
-        if let entry = node.entry, !entry.isDirectory {
-            return entry
-        }
-        let prefix = node.path.hasSuffix("/") ? node.path : "\(node.path)/"
-        return entries.first { !$0.isDirectory && $0.path.hasPrefix(prefix) }
-    }
-
-    private var password: String? {
+    var password: String? {
         archivePassword
     }
 
-    private func requestPassword() -> Bool {
+    func requestPassword() -> Bool {
         do {
             guard let password = try ArchivePasswordPrompt.requestPassword(for: archiveURL, validator: { [service] password in
                 try service.validatePassword(password)
@@ -1716,7 +881,7 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
         }
     }
 
-    private func updateSelectionState() {
+    func updateSelectionState() {
         let hasSelection = !selectedEntries().isEmpty
         setToolbarItem(
             button: extractButton,
@@ -1740,11 +905,11 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
         statusLabel.stringValue = "压缩包大小：\(sizeText)，共 \(fileCount) 个文件，\(folderCount) 个文件夹" + (mayRequirePassword ? "，已加密" : "")
     }
 
-    private func archiveFileSize() -> Int64? {
+    func archiveFileSize() -> Int64? {
         (try? archiveURL.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init)
     }
 
-    private func text(for node: Node, column: NSUserInterfaceItemIdentifier) -> String {
+    func text(for node: Node, column: NSUserInterfaceItemIdentifier) -> String {
         switch column {
         case Column.name:
             return node.name
@@ -1761,7 +926,7 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
         }
     }
 
-    private func kindTitle(for node: Node) -> String {
+    func kindTitle(for node: Node) -> String {
         if node.isDirectory {
             return "文件夹"
         }
@@ -1772,7 +937,7 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
         return ext.isEmpty ? "文件" : "\(ext.uppercased()) 文件"
     }
 
-    private func kindTitle(for entry: ArchiveBrowserEntry) -> String {
+    nonisolated func kindTitle(for entry: ArchiveBrowserEntry) -> String {
         if entry.isDirectory {
             return "文件夹"
         }
@@ -1783,7 +948,7 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
         return ext.isEmpty ? "文件" : "\(ext.uppercased()) 文件"
     }
 
-    private func icon(for node: Node) -> NSImage {
+    func icon(for node: Node) -> NSImage {
         if node.isDirectory {
             return NSImage(systemSymbolName: "folder.fill", accessibilityDescription: nil) ?? NSImage()
         }
@@ -1794,7 +959,7 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
         return NSImage(systemSymbolName: "doc", accessibilityDescription: nil) ?? NSImage()
     }
 
-    private func expandAll() {
+    func expandAll() {
         for node in visibleNodes {
             outlineView.expandItem(node, expandChildren: true)
         }
@@ -1812,11 +977,11 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
         button.setTitle(label.stringValue)
     }
 
-    private func setToolbarButtonSymbol(_ button: ArchiveToolbarButton, named name: String, pointSize: CGFloat, weight: NSFont.Weight) {
+    func setToolbarButtonSymbol(_ button: ArchiveToolbarButton, named name: String, pointSize: CGFloat, weight: NSFont.Weight) {
         button.setImage(configuredSymbol(named: name, pointSize: pointSize, weight: weight))
     }
 
-    private func configuredSymbol(named name: String, pointSize: CGFloat, weight: NSFont.Weight) -> NSImage {
+    func configuredSymbol(named name: String, pointSize: CGFloat, weight: NSFont.Weight) -> NSImage {
         let image = NSImage(systemSymbolName: name, accessibilityDescription: nil) ?? NSImage()
         if #available(macOS 11.0, *) {
             return image.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: pointSize, weight: weight)) ?? image

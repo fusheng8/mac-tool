@@ -1,7 +1,12 @@
 import Foundation
 
-final class RuntimeStatusStore {
-    var onChange: (() -> Void)?
+final class RuntimeStatusStore: @unchecked Sendable {
+    private let callbackLock = NSLock()
+    private var callback: (@Sendable () -> Void)?
+    var onChange: (@Sendable () -> Void)? {
+        get { callbackLock.withLock { callback } }
+        set { callbackLock.withLock { callback = newValue } }
+    }
 
     private let lock = NSLock()
     private var statuses: [String: ProfileRuntimeStatus] = [:]

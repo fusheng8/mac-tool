@@ -64,9 +64,7 @@ final class ApplicationUninstallerView: NSView, NSTableViewDataSource, NSTableVi
         title: "正在扫描应用",
         detail: "正在读取应用目录、Homebrew 信息和卸载保护规则。"
     )
-    private let cancellationLock = NSLock()
-    private var cancellationRequested = false
-    private var adminKeepAliveTimer: DispatchSourceTimer?
+    private let cancellation = BatchCancellation()
 
     init() {
         super.init(frame: .zero)
@@ -163,7 +161,10 @@ final class ApplicationUninstallerView: NSView, NSTableViewDataSource, NSTableVi
         historyButton.target = self
         historyButton.action = #selector(showHistory)
 
-        let stack = NSStackView(views: [label, filterSelect, separatorDot(), selectAllButton, clearButton, historyButton])
+        let orphans = MacTextButton(title: "残留扫描", symbolName: "magnifyingglass")
+        orphans.target = self
+        orphans.action = #selector(scanOrphans)
+        let stack = NSStackView(views: [label, filterSelect, separatorDot(), selectAllButton, clearButton, historyButton, orphans])
         stack.orientation = .horizontal
         stack.alignment = .centerY
         stack.spacing = 8
@@ -454,7 +455,7 @@ final class ApplicationUninstallerView: NSView, NSTableViewDataSource, NSTableVi
         selectAllButton.isEnabled = filteredApplications.contains(where: \.canUninstall) && canInteract
         historyButton.isEnabled = canInteract
         cancelBatchButton.isHidden = !isExecuting
-        cancelBatchButton.isEnabled = isExecuting && !isCancellationRequested()
+        cancelBatchButton.isEnabled = isExecuting && !cancellation.requested
         table.enumerateAvailableRowViews { [weak self] _, index in
             guard let self, self.filteredApplications.indices.contains(index),
                   let row = self.table.view(atColumn: 0, row: index, makeIfNecessary: false) as? ApplicationUninstallRowView else { return }
@@ -597,7 +598,7 @@ final class ApplicationUninstallerView: NSView, NSTableViewDataSource, NSTableVi
         sheetWindow.contentView?.subviews.forEach { $0.isHidden = true }
         statusLabel.stringValue = "正在卸载..."
         summaryLabel.stringValue = "正在执行卸载，请不要关闭窗口。"
-        setCancellationRequested(false)
+        cancellation.requested = false
         updateActions()
 
         workQueue.async { [weak self] in
@@ -608,12 +609,10 @@ final class ApplicationUninstallerView: NSView, NSTableViewDataSource, NSTableVi
             let batchID = UUID()
             self.uninstaller.recordBatchAudit(batchID: batchID, mode: .commit, status: "batch-started", message: "开始批量卸载 \(plans.count) 个应用")
             self.uninstaller.prepareAdministratorAuthorizationIfNeeded(for: plans)
-            self.startAdminKeepAliveIfNeeded(for: plans)
-            defer {
-                self.stopAdminKeepAlive()
-            }
+            let keepAlive = self.adminKeepAlive(for: plans)
+            defer { keepAlive?.cancel() }
             for plan in plans {
-                if self.isCancellationRequested() {
+                if self.cancellation.requested {
                     failures.append("用户已停止后续队列")
                     self.uninstaller.recordBatchAudit(batchID: batchID, mode: .commit, status: "cancelled", message: "用户停止后续队列")
                     break
@@ -645,7 +644,7 @@ final class ApplicationUninstallerView: NSView, NSTableViewDataSource, NSTableVi
                 self.selectedApplicationIDs.removeAll()
                 self.plansByApplicationID.removeAll()
                 self.hasLoaded = false
-                self.setCancellationRequested(false)
+                self.cancellation.requested = false
                 self.isExecuting = false
                 self.updateActions()
                 self.refreshApplications(force: true)
@@ -657,7 +656,7 @@ final class ApplicationUninstallerView: NSView, NSTableViewDataSource, NSTableVi
                 let message: String
                 if failures.isEmpty {
                     if homebrewSuccessCount > 0 {
-                        message = "已处理 \(removedCount) 个应用，其中 \(homebrewSuccessCount) 个 Homebrew 项通过 brew --zap 卸载；\(trashSuccessCount) 个用户级项目已移到废纸篓，计划内状态调整已记录到历史。"
+                        message = "已处理 \(removedCount) 个应用，其中 \(homebrewSuccessCount) 个 Homebrew 项通过 Homebrew 卸载；\(trashSuccessCount) 个用户级项目已移到废纸篓，计划内状态调整已记录到历史。"
                     } else {
                         message = "已处理 \(removedCount) 个应用。\(trashSuccessCount) 个可删除项目已移到废纸篓；系统级残留仍保留为提示。"
                     }
@@ -671,11 +670,32 @@ final class ApplicationUninstallerView: NSView, NSTableViewDataSource, NSTableVi
 
     @objc private func cancelExecutingBatch() {
         guard isExecuting else { return }
-        setCancellationRequested(true)
+        cancellation.requested = true
         updateActions()
         MacMotion.replaceContent(statusLabel)
         statusLabel.stringValue = "正在停止队列..."
         summaryLabel.stringValue = "当前应用处理结束后会停止后续卸载。"
+    }
+
+    @objc private func scanOrphans() {
+        guard !isBusy else { return }
+        let installed = applications
+        isLoading = true
+        updateActions()
+        statusLabel.stringValue = "核对残留…"
+        workQueue.async { [weak self] in
+            guard let self else { return }
+            let paths = self.uninstaller.orphanCandidates(installed: installed)
+            DispatchQueue.main.async {
+                self.isLoading = false
+                self.updateActions()
+                self.applyFilter()
+                if paths.isEmpty { MacDialog.message("未发现可疑残留"); return }
+                guard let index = MacDialog.choose("发现 \(paths.count) 个待核对项目", options: paths.map { ($0.path as NSString).abbreviatingWithTildeInPath },
+                    message: "未找到所属应用，可能来自未挂载磁盘或未授权的目录。仅供核对，不自动清理。", verb: "在 Finder 查看") else { return }
+                NSWorkspace.shared.activateFileViewerSelecting([paths[index]])
+            }
+        }
     }
 
     @objc private func showHistory() {
@@ -693,17 +713,13 @@ final class ApplicationUninstallerView: NSView, NSTableViewDataSource, NSTableVi
         }
     }
 
-    private func setCancellationRequested(_ value: Bool) {
-        cancellationLock.lock()
-        cancellationRequested = value
-        cancellationLock.unlock()
-    }
-
-    private func isCancellationRequested() -> Bool {
-        cancellationLock.lock()
-        let value = cancellationRequested
-        cancellationLock.unlock()
-        return value
+    private final class BatchCancellation: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = false
+        var requested: Bool {
+            get { lock.withLock { value } }
+            set { lock.withLock { value = newValue } }
+        }
     }
 
     private func finishPreview() {
@@ -713,25 +729,19 @@ final class ApplicationUninstallerView: NSView, NSTableViewDataSource, NSTableVi
         updateSummary()
     }
 
-    private func startAdminKeepAliveIfNeeded(for plans: [ApplicationUninstallPlan]) {
+    nonisolated private func adminKeepAlive(for plans: [ApplicationUninstallPlan]) -> DispatchSourceTimer? {
         let needsAdmin = plans.contains { plan in
             plan.trashItems.contains { $0.requiresAdmin }
         }
-        guard needsAdmin else { return }
-        stopAdminKeepAlive()
+        guard needsAdmin else { return nil }
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
         timer.schedule(deadline: .now() + 45, repeating: 45)
         timer.setEventHandler { [weak self] in
             guard let self else { return }
             self.uninstaller.prepareAdministratorAuthorizationIfNeeded(for: plans)
         }
-        adminKeepAliveTimer = timer
         timer.resume()
-    }
-
-    private func stopAdminKeepAlive() {
-        adminKeepAliveTimer?.cancel()
-        adminKeepAliveTimer = nil
+        return timer
     }
 
     private func showAlert(title: String, message: String) {
@@ -997,6 +1007,28 @@ private final class ApplicationUninstallRowView: NSControl {
 
 final class ApplicationUninstallPlanWindowController: NSWindowController, NSWindowDelegate {
     private let plans: [ApplicationUninstallPlan]
+    private let scope = MacSelectControl()
+    private let zap = MacCheckboxControl()
+    private let list = NSStackView()
+    private var choices: [(UUID, String, MacCheckboxControl)] = []
+    private var selectedPlans: [ApplicationUninstallPlan] {
+        plans.map { plan in
+            let excluded = Set(choices.filter { $0.0 == plan.id && $0.2.state == .off }.map { $0.1 })
+            return plan.selecting(RemovalScope(rawValue: scope.selectedIndex) ?? .app, excluding: excluded, zap: zap.state == .on)
+        }
+    }
+
+    @objc private func rebuildPlans() {
+        choices.removeAll()
+        list.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        zap.isEnabled = scope.selectedIndex == 2
+        if !zap.isEnabled { zap.state = .off }
+        for plan in selectedPlans {
+            let section = planSection(plan)
+            list.addArrangedSubview(section)
+            section.widthAnchor.constraint(equalTo: list.widthAnchor, constant: -8).isActive = true
+        }
+    }
     private let onDryRun: ([ApplicationUninstallPlan]) -> Void
     private let onConfirm: ([ApplicationUninstallPlan], NSWindow) -> Void
     private let onClose: () -> Void
@@ -1047,7 +1079,20 @@ final class ApplicationUninstallPlanWindowController: NSWindowController, NSWind
             ? "命令项会按下方清单执行，不经过废纸篓；其余用户级项目移到废纸篓，系统级残留仅提示。"
             : "确认后会按下方清单移动到废纸篓；系统级残留默认保留为提示。"
         let subtitle = MacAssistantUI.caption(subtitleText)
-        let headerStack = NSStackView(views: [title, subtitle])
+        scope.items = RemovalScope.allCases.map(\.title)
+        scope.target = self
+        scope.action = #selector(rebuildPlans)
+        scope.widthAnchor.constraint(equalToConstant: 170).isActive = true
+        scope.setAccessibilityLabel("卸载范围")
+        let modes = NSStackView(views: [scope])
+        if plans.contains(where: { $0.application.homebrewCask != nil && !$0.keepsSharedData }) {
+            zap.target = self
+            zap.action = #selector(rebuildPlans)
+            zap.setAccessibilityLabel("Homebrew 彻底卸载")
+            modes.addArrangedSubview(zap)
+            modes.addArrangedSubview(MacAssistantUI.caption("附加 --zap（可能删除共享数据）"))
+        }
+        let headerStack = NSStackView(views: [title, subtitle, modes])
         headerStack.orientation = .vertical
         headerStack.alignment = .leading
         headerStack.spacing = 4
@@ -1059,18 +1104,13 @@ final class ApplicationUninstallPlanWindowController: NSWindowController, NSWind
         scrollView.drawsBackground = false
         scrollView.translatesAutoresizingMaskIntoConstraints = false
 
-        let list = NSStackView()
         list.orientation = .vertical
         list.alignment = .leading
         list.spacing = 12
         list.edgeInsets = NSEdgeInsets(top: 4, left: 4, bottom: 16, right: 4)
         list.translatesAutoresizingMaskIntoConstraints = false
 
-        for plan in plans {
-            let section = planSection(plan)
-            list.addArrangedSubview(section)
-            section.widthAnchor.constraint(equalTo: list.widthAnchor).isActive = true
-        }
+        rebuildPlans()
 
         let document = MacFlippedView()
         document.translatesAutoresizingMaskIntoConstraints = false
@@ -1160,14 +1200,27 @@ final class ApplicationUninstallPlanWindowController: NSWindowController, NSWind
         if !plan.trashItems.isEmpty {
             stack.addArrangedSubview(groupLabel("移到废纸篓"))
             for item in plan.trashItems {
-                stack.addArrangedSubview(itemLine("\(item.category.rawValue)：\(item.displayName)  \(ByteCountFormatter.macToolString(from: item.sizeBytes))", color: .labelColor))
+                let modified = item.detail.map { "  ·  \($0)" } ?? ""
+                let line = itemLine("\(item.category.rawValue)  \(item.displayName)  \(ByteCountFormatter.macToolString(from: item.sizeBytes))\(modified)", color: .labelColor)
+                line.toolTip = item.url?.path
+                if item.category == .applicationBundle {
+                    stack.addArrangedSubview(line)
+                } else {
+                    let check = MacCheckboxControl()
+                    check.state = .on
+                    check.setAccessibilityLabel(item.displayName)
+                    choices.append((plan.id, item.id, check))
+                    let row = NSStackView(views: [check, line])
+                    stack.addArrangedSubview(row)
+                    row.widthAnchor.constraint(lessThanOrEqualTo: stack.widthAnchor, constant: -24).isActive = true
+                }
             }
         }
 
         if !plan.reviewOnlyItems.isEmpty {
             stack.addArrangedSubview(groupLabel("仅提示，不删除"))
             for item in plan.reviewOnlyItems {
-                stack.addArrangedSubview(itemLine("\(item.category.rawValue)：\(item.displayName)", color: .secondaryLabelColor))
+                stack.addArrangedSubview(itemLine("\(item.category.rawValue)  \(item.displayName)  ·  \(item.detail ?? "")", color: .secondaryLabelColor))
             }
         }
 
@@ -1200,14 +1253,20 @@ final class ApplicationUninstallPlanWindowController: NSWindowController, NSWind
 
     @objc private func confirm() {
         guard let window else { return }
+        let selection = selectedPlans
+        let alert = NSAlert()
+        alert.messageText = "确认卸载 \(selection.count) 个应用？"
+        alert.informativeText = "\(selection.map(\.application.displayName).joined(separator: "、"))\n已选 \(selection.flatMap(\.trashItems).count) 项，另有 \(selection.flatMap(\.commandItems).count) 条命令。命令操作无法从废纸篓撤销。" + (zap.state == .on ? "\n--zap 可能额外删除配置和共享数据，勾选项不能限制 Homebrew 自身的清理范围。" : "")
+        alert.addSafeConfirmation("卸载")
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
         didNotifyClose = true
         setActionsEnabled(false)
-        onConfirm(plans, window)
+        onConfirm(selection, window)
     }
 
     @objc private func dryRun() {
         setActionsEnabled(false)
-        onDryRun(plans)
+        onDryRun(selectedPlans)
     }
 
     @objc private func cancel() {
@@ -1220,6 +1279,9 @@ final class ApplicationUninstallPlanWindowController: NSWindowController, NSWind
     }
 
     func setActionsEnabled(_ enabled: Bool) {
+        scope.isEnabled = enabled
+        zap.isEnabled = enabled && scope.selectedIndex == 2
+        choices.forEach { $0.2.isEnabled = enabled }
         dryRunButton.isEnabled = enabled
         confirmButton.isEnabled = enabled
         cancelButton.isEnabled = enabled
@@ -1285,10 +1347,16 @@ final class ApplicationUninstallHistoryWindowController: NSWindowController {
         list.spacing = 8
         list.edgeInsets = NSEdgeInsets(top: 4, left: 4, bottom: 16, right: 4)
         list.translatesAutoresizingMaskIntoConstraints = false
+        var seen = Set<String>()
         for entry in entries {
-            let row = historyRow(entry)
+            let key = entry.bundleID ?? entry.app ?? "批量操作"
+            guard seen.insert(key).inserted else { continue }
+            list.addArrangedSubview(MacAssistantUI.title(entry.app ?? key, size: 13, weight: .semibold))
+            for record in entries where (record.bundleID ?? record.app ?? "批量操作") == key {
+                let row = historyRow(record)
             list.addArrangedSubview(row)
-            row.widthAnchor.constraint(equalTo: list.widthAnchor).isActive = true
+                row.widthAnchor.constraint(equalTo: list.widthAnchor, constant: -8).isActive = true
+            }
         }
 
         let document = MacFlippedView()
@@ -1331,6 +1399,21 @@ final class ApplicationUninstallHistoryWindowController: NSWindowController {
         ])
     }
 
+    @objc private func restoreItem(_ sender: MacTextButton) {
+        guard entries.indices.contains(sender.tag) else { return }
+        let entry = entries[sender.tag]
+        let alert = NSAlert()
+        alert.messageText = "将项目恢复到原位置？"
+        alert.informativeText = entry.path ?? ""
+        alert.addSafeConfirmation("恢复")
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
+        do {
+            try ApplicationUninstaller().restore(entry)
+            sender.title = "已恢复"
+            sender.isEnabled = false
+        } catch { MacDialog.message("无法恢复", error.localizedDescription) }
+    }
+
     private func historyRow(_ entry: ApplicationUninstallAuditEntry) -> NSView {
         let box = LayerBackedView()
         let status = entry.status ?? "unknown"
@@ -1360,6 +1443,13 @@ final class ApplicationUninstallHistoryWindowController: NSWindowController {
         stack.alignment = .leading
         stack.spacing = 4
         stack.translatesAutoresizingMaskIntoConstraints = false
+        if entry.trashPath != nil, let index = entries.firstIndex(where: { $0.id == entry.id }) {
+            let restore = MacTextButton(title: "从废纸篓恢复", role: .link)
+            restore.tag = index
+            restore.target = self
+            restore.action = #selector(restoreItem)
+            stack.addArrangedSubview(restore)
+        }
         box.addSubview(statusLabel)
         box.addSubview(stack)
 

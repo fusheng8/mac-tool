@@ -83,7 +83,88 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
         }
     }
 
+    private var annotations: [Int: PortProject] = UserDefaults.standard.data(forKey: "port.projects")
+        .flatMap { try? JSONDecoder().decode([Int: PortProject].self, from: $0) } ?? [:]
+    private let interval = MacSelectControl()
+    private let seconds = [0, 2, 5, 10]
+    private var automatic: Timer?
+    private var project: String?
+    private var previous: [PortUsage]?
+    private var lastChanges = ""
+    private let projectButton = MacTextButton(title: "项目", symbolName: "folder")
+    private var pendingVerification: [PortUsage] = []
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        updateTimer()
+    }
+
+    @objc private func updateTimer() {
+        automatic?.invalidate()
+        automatic = nil
+        let n = seconds[interval.selectedIndex]
+        guard window != nil, n > 0 else { return }
+        UserDefaults.standard.set(n, forKey: "port.interval")
+        let timer = MainRunLoopTimer.make(owner: self, timeInterval: Double(n), repeats: true) { [weak self] _ in
+            guard let self, self.window?.occlusionState.contains(.visible) == true,
+                  !self.isHiddenOrHasHiddenAncestor, self.window?.attachedSheet == nil else { return }
+            self.refresh(quiet: true)
+        }
+        timer.tolerance = 0.25
+        RunLoop.main.add(timer, forMode: .default)
+        automatic = timer
+    }
+
+    @objc private func setInterval() {
+        UserDefaults.standard.set(seconds[interval.selectedIndex], forKey: "port.interval")
+        updateTimer()
+    }
+
+    @objc private func projects() {
+        let menu = NSMenu()
+        let alertsKey = "port.changeNotifications"
+        let enabled = UserDefaults.standard.bool(forKey: alertsKey)
+        menu.addAction(enabled ? "关闭端口变化通知" : "开启端口变化通知") {
+            UserDefaults.standard.set(!enabled, forKey: alertsKey)
+        }
+        menu.addAction("全部项目") { [weak self] in self?.selectProject(nil) }
+        menu.addAction("添加端口备注…") { [weak self] in self?.editPort(nil) }
+        if !lastChanges.isEmpty {
+            menu.addAction("最近变化…") { [weak self] in MacDialog.message("监听变化", self?.lastChanges ?? "") }
+        }
+        for name in Set(annotations.values.map(\.project)).sorted() {
+            menu.addItem(.separator())
+            menu.addAction(name.isEmpty ? "未分组" : "筛选 · " + name) { [weak self] in self?.selectProject(name) }
+            for port in annotations.keys.sorted() where annotations[port]?.project == name {
+                let live = usages.contains { $0.port == port }
+                let status = live ? "监听中" : (refreshError == nil && udpError == nil && previous != nil ? "未监听" : "未知")
+                menu.addAction("    \(port)   \(annotations[port]?.note ?? "")   ·   \(status) …") { [weak self] in self?.editPort(port) }
+            }
+        }
+        menu.popUp(positioning: nil, at: .zero, in: projectButton)
+    }
+
+    private func selectProject(_ name: String?) {
+        project = name
+        projectButton.title = name == nil ? "项目" : "已筛选"
+        projectButton.toolTip = name
+        applyFilter()
+    }
+
+    private func editPort(_ fixed: Int?) {
+        let saved = annotations[fixed ?? 0]
+        let fields = (fixed == nil ? [("端口号", "")] : []) + [("项目名称", saved?.project ?? ""), ("端口备注", saved?.note ?? "")]
+        guard let values = MacDialog.input(fixed.map { "端口 \($0)" } ?? "添加端口", fields: fields, detail: "按端口号保存，项目和备注都留空可移除。") else { return }
+        guard let port = fixed ?? Int(values[0]), (1...65535).contains(port) else { MacDialog.message("端口应为 1 到 65535"); return }
+        let text = values.suffix(2).map { String($0.trimmingCharacters(in: .whitespacesAndNewlines).prefix(60)) }
+        let entry = PortProject(project: text[0], note: text[1])
+        annotations[port] = entry.label.isEmpty ? nil : entry
+        UserDefaults.standard.set(try? JSONEncoder().encode(annotations), forKey: "port.projects")
+        selectProject(nil)
+    }
+
     private let manager: PortManager
+    private var udpError: String?
     private var refreshError: String?
     private var usages: [PortUsage] = []
     private var filteredUsages: [PortUsage] = []
@@ -127,11 +208,8 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
         fatalError("未实现 init(coder:)")
     }
 
-    deinit {
-        NotificationCenter.default.removeObserver(self)
-    }
-
     func find(port: Int) {
+        selectProject(nil)
         protocols.selection = 0
         setFavoritesOnly(false)
         scopeSelect.selectedIndex = 0
@@ -198,7 +276,15 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
         searchField.setAccessibilityLabel(searchField.placeholder)
         statusLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 184).isActive = true
         counts.textColor = .secondaryLabelColor
-        let actions = NSStackView(views: [statusLabel, MacGlassSurface(refreshButton, placement: .action)])
+        interval.items = ["手动刷新", "每 2 秒", "每 5 秒", "每 10 秒"]
+        interval.selectedIndex = seconds.firstIndex(of: UserDefaults.standard.integer(forKey: "port.interval")) ?? 0
+        interval.setAccessibilityLabel("端口自动刷新间隔")
+        interval.widthAnchor.constraint(equalToConstant: 108).isActive = true
+        interval.target = self
+        interval.action = #selector(setInterval)
+        projectButton.target = self
+        projectButton.action = #selector(projects)
+        let actions = NSStackView(views: [statusLabel, projectButton, interval, MacGlassSurface(refreshButton, placement: .action)])
         actions.spacing = 10
         actions.alignment = .centerY
         return actions
@@ -348,46 +434,74 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
         tableView.addTableColumn(column)
     }
 
-    func refresh() {
+    func refresh() { refresh(quiet: false) }
+
+    private func refresh(quiet: Bool) {
         guard !isLoading else { return }
         isLoading = true
         refreshError = nil
+        udpError = nil
         statusLabel.toolTip = nil
         placeholder.toolTip = nil
         refreshButton.isEnabled = false
-        statusLabel.stringValue = "正在刷新…"
-        if filteredUsages.isEmpty {
+        if !quiet { statusLabel.stringValue = "正在刷新…" }
+        if !quiet && filteredUsages.isEmpty {
             placeholder.showMessage(title: "正在读取监听端口", detail: "可先输入端口号或应用名称", loading: true)
         }
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
-            let result = Result { try self.manager.listListeningPorts() }
+            let result = Result { try self.manager.scanListeningPorts() }
             DispatchQueue.main.async { [self] in
                 self.isLoading = false
-                self.refreshButton.spinOnce()
+                if !quiet { self.refreshButton.spinOnce() }
                 self.refreshButton.isEnabled = true
 
                 switch result {
-                case .success(let usages):
-                    self.usages = usages
+                case .success(let scan):
+                    self.usages = scan.usages
+                    self.udpError = scan.udpError
                 case .failure(let error):
                     self.usages = []
                     self.refreshError = error.localizedDescription
                 }
-                self.applyFilter()
-                if !self.filteredUsages.isEmpty { MacMotion.appear(self.scrollView, y: 5) }
+                self.applyFilter(preserve: quiet)
+                if self.refreshError == nil && self.udpError == nil {
+                    if let previous = self.previous {
+                        let change = PortChanges.summary(previous, self.usages)
+                        if !change.isEmpty {
+                            self.lastChanges = change
+                            if quiet && UserDefaults.standard.bool(forKey: "port.changeNotifications") {
+                                MacAssistantNotifier.notify(title: "端口监听变化", message: String(change.prefix(180)))
+                            }
+                            self.statusLabel.stringValue = change
+                            self.statusLabel.toolTip = change
+                        }
+                    }
+                    self.previous = self.usages
+                }
+                for usage in self.pendingVerification {
+                    let unknown = self.refreshError != nil || (usage.protocolName == "UDP" && self.udpError != nil)
+                    let result = unknown ? "\(usage.port) 释放状态未知，请刷新" : PortChanges.verification(usage, after: self.usages)
+                    self.lastChanges = result
+                    self.statusLabel.stringValue = result
+                    self.statusLabel.toolTip = result
+                }
+                self.pendingVerification.removeAll()
+                if !quiet && !self.filteredUsages.isEmpty { MacMotion.appear(self.scrollView, y: 5) }
             }
         }
     }
 
-    private func applyFilter() {
+    private func applyFilter(preserve: Bool = false) {
+        let expanded = expandedRow.flatMap { filteredUsages.indices.contains($0) ? filteredUsages[$0].id : nil }
+        let selected = filteredUsages.indices.contains(tableView.selectedRow) ? filteredUsages[tableView.selectedRow].id : nil
         expandedRow = nil
         let query = searchField.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let exact = query.hasPrefix(":") ? ControlCenterRoute.portNumber(query) : nil
         filteredUsages = usages
             .filter { protocolFilter.includes($0) && (!favoritesOnly || favoritePorts.contains($0.port)) }
-            .filter { scopeFilter.includes($0) }
+            .filter { scopeFilter.includes($0) && (project == nil || annotations[$0.port]?.project == project) }
             .filter { usage in
                 if let exact { return usage.port == exact }
                 guard !query.isEmpty else { return true }
@@ -400,17 +514,22 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
                     "\(usage.pid)",
                     usage.endpoint,
                     usage.displayPath,
-                    usage.user,
+                    usage.user, annotations[usage.port]?.label ?? "",
                     favoritePorts.contains(usage.port) ? "常用 收藏 favorite" : ""
                 ].contains { $0.lowercased().contains(query) }
             }
         let tcp = usages.lazy.filter { $0.protocolName == "TCP" }.count
         let udp = usages.lazy.filter { $0.protocolName == "UDP" }.count
-        counts.stringValue = usages.isEmpty ? "" : "\(usages.count)      TCP \(tcp)   ·   UDP \(udp)"
+        counts.stringValue = udpError != nil ? "TCP \(tcp)   ·   UDP 未知" : usages.isEmpty ? "" : "\(usages.count)      TCP \(tcp)   ·   UDP \(udp)"
         sortFilteredUsages()
+        if preserve { expandedRow = filteredUsages.firstIndex { $0.id == expanded } }
         updateColumnWidths()
         tableView.reloadData()
-        if !filteredUsages.isEmpty { tableView.scrollRowToVisible(0) }
+        if preserve {
+            if let index = filteredUsages.firstIndex(where: { $0.id == selected }) {
+                tableView.selectRowIndexes([index], byExtendingSelection: false)
+            } else { tableView.deselectAll(nil) }
+        } else if !filteredUsages.isEmpty { tableView.scrollRowToVisible(0) }
         if isLoading { return }
         placeholder.stopAnimating()
         // A background refresh can finish after navigation. Keep its error on
@@ -425,6 +544,14 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
             return
         }
         placeholder.isHidden = !filteredUsages.isEmpty
+        if let udpError {
+            statusLabel.stringValue = "UDP 查询失败，请刷新"
+            statusLabel.toolTip = udpError
+            if filteredUsages.isEmpty {
+                placeholder.showMessage(title: "没有匹配的 TCP 结果", detail: udpError, loading: false)
+            }
+            return
+        }
         if filteredUsages.isEmpty {
             placeholder.showMessage(title: usages.isEmpty ? "未发现监听端口" : "没有匹配的端口",
                                     detail: usages.isEmpty ? "启动服务后点击刷新" : "试试其他关键词，或放宽协议和地址筛选", loading: false)
@@ -605,7 +732,17 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
             let name = MacAssistantUI.title(usage.displayName, size: 15, weight: .medium)
             name.lineBreakMode = .byTruncatingMiddle
             name.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-            let cell = centeredCell(NSStackView(views: [icon, name]))
+            let titles = NSStackView(views: [name])
+            titles.orientation = .vertical
+            titles.alignment = .leading
+            titles.spacing = 1
+            if let text = annotations[usage.port]?.label {
+                let label = MacAssistantUI.caption(text, size: 11)
+                label.lineBreakMode = .byTruncatingTail
+                label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+                titles.addArrangedSubview(label)
+            }
+            let cell = centeredCell(NSStackView(views: [icon, titles]))
             cell.toolTip = usage.displayPath
             return cell
         case ColumnID.pid:
@@ -771,6 +908,14 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
             guard let self, let current = self.filteredUsages.firstIndex(of: usage) else { return }
             self.toggleExpansion(at: current)
         }
+        menu.addAction("编辑项目与备注…") { [weak self] in self?.editPort(usage.port) }
+        if usage.protocolName == "TCP", ["*", "0.0.0.0", "127.0.0.1", "::", "::1", "localhost"].contains(usage.listenAddress) {
+            let host = usage.listenAddress == "::1" || usage.listenAddress == "::" ? "[::1]" : "127.0.0.1"
+            let scheme = [443, 8443].contains(usage.port) ? "https" : "http"
+            if let url = URL(string: "\(scheme)://\(host):\(usage.port)") {
+                menu.addAction("浏览器打开 \(url.absoluteString)") { NSWorkspace.shared.open(url) }
+            }
+        }
         menu.addAction("查看进程详情") { [weak self] in self?.showDetails(for: usage) }
         menu.addAction(favoritePorts.contains(usage.port) ? "取消常用端口" : "标记为常用端口") { [weak self] in
             self?.toggleFavoritePort(usage.port)
@@ -828,6 +973,15 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
         }
     }
 
+    private func verifyStop(_ usage: PortUsage) {
+        if isLoading {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in self?.verifyStop(usage) }
+            return
+        }
+        pendingVerification.append(usage)
+        refresh()
+    }
+
     private func performStop(_ usage: PortUsage, method: PortStopMethod) {
         DispatchQueue.global(qos: .userInitiated).async { [weak self, manager] in
             let result = Result { try manager.stop(usage, method: method) }
@@ -836,7 +990,7 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
                 case .success:
                     AppLogger.shared.info("已请求停止端口进程：method=\(method.displayName), port=\(usage.port), pid=\(usage.pid), app=\(usage.displayName)")
                     DispatchQueue.main.asyncAfter(deadline: .now() + (method == .graceful ? 1.2 : 0.5)) { [weak self] in
-                        self?.refresh()
+                        self?.verifyStop(usage)
                     }
                 case .failure(let error):
                     self?.showAlert(title: "停止失败", message: error.localizedDescription)
@@ -940,8 +1094,6 @@ private final class PortInlineSummary: NSView {
         ])
     }
     required init?(coder: NSCoder) { nil }
-    deinit { timer?.invalidate() }
-
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         NotificationCenter.default.removeObserver(self)
@@ -960,7 +1112,7 @@ private final class PortInlineSummary: NSView {
         timer = nil
         baseline = nil
         guard window?.occlusionState.contains(.visible) == true, !isHiddenOrHasHiddenAncestor else { return }
-        let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in self?.sample() }
+        let timer = MainRunLoopTimer.make(owner: self, timeInterval: 2, repeats: true) { [weak self] _ in self?.sample() }
         timer.tolerance = 0.3
         self.timer = timer
         RunLoop.main.add(timer, forMode: .common)
@@ -1126,430 +1278,4 @@ private final class PortTableHeaderView: NSView {
             x += column.width
         }
     }
-}
-
-enum PortDetailResponse {
-    case close
-    case stop(PortStopMethod)
-}
-
-final class PortDetailWindowController: NSWindowController, NSWindowDelegate {
-    private let usage: PortUsage
-    private let manager: PortManager
-    private let resourceQueue = DispatchQueue(label: "com.fusheng.mac-tool.port-detail-resource", qos: .utility)
-    private var response: PortDetailResponse = .close
-    private var refreshTimer: Timer?
-    private var baseline: PortManager.ResourceBaseline?
-    private var resourceLabels: [ResourceField: NSTextField] = [:]
-    private var stopButton: MacTextButton?
-    private var stopMethodPopup: MacSelectControl?
-    private var isProcessAlive = true
-    private var isResourceSnapshotLoading = false
-
-    init(usage: PortUsage, manager: PortManager) {
-        self.usage = usage
-        self.manager = manager
-        let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 600, height: 580),
-            styleMask: [.titled, .closable],
-            backing: .buffered,
-            defer: false
-        )
-        window.title = "端口详情"
-        window.isReleasedWhenClosed = false
-        super.init(window: window)
-        window.delegate = self
-        buildUI()
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("未实现 init(coder:)")
-    }
-
-    func present(on parent: NSWindow, completion: @escaping (PortDetailResponse) -> Void) {
-        guard let window else { return }
-        parent.beginSheet(window) { [self] _ in
-            refreshTimer?.invalidate()
-            completion(response)
-        }
-        startRefreshing()
-    }
-
-    func windowDidChangeOcclusionState(_ notification: Notification) {
-        if window?.occlusionState.contains(.visible) == true {
-            startRefreshing()
-        } else {
-            refreshTimer?.invalidate()
-            refreshTimer = nil
-            baseline = nil
-        }
-    }
-
-    deinit {
-        refreshTimer?.invalidate()
-    }
-
-    private func buildUI() {
-        guard let contentView = window?.contentView else { return }
-        contentView.wantsLayer = true
-        window?.backgroundColor = MacAssistantUI.Color.window
-
-        let root = NSStackView()
-        root.orientation = .vertical
-        root.alignment = .leading
-        root.spacing = 16
-        root.edgeInsets = NSEdgeInsets(top: 22, left: 24, bottom: 20, right: 24)
-        root.translatesAutoresizingMaskIntoConstraints = false
-        contentView.addSubview(root)
-
-        NSLayoutConstraint.activate([
-            root.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
-            root.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
-            root.topAnchor.constraint(equalTo: contentView.topAnchor),
-            root.bottomAnchor.constraint(equalTo: contentView.bottomAnchor)
-        ])
-
-        root.addArrangedSubview(headerView())
-        root.addArrangedSubview(detailCard())
-        root.addArrangedSubview(buttonRow())
-    }
-
-    private func headerView() -> NSView {
-        let title = MacAssistantUI.title("\(usage.displayName) 正在监听 \(usage.port)", size: 17, weight: .bold)
-        title.maximumNumberOfLines = 2
-        let subtitle = MacAssistantUI.caption("停止进程会影响它占用的所有端口，请先确认进程和路径。", size: 12)
-        subtitle.maximumNumberOfLines = 2
-
-        let stack = NSStackView(views: [title, subtitle])
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 5
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        stack.widthAnchor.constraint(equalToConstant: 512).isActive = true
-        return stack
-    }
-
-    private func detailCard() -> NSView {
-        let card = LayerBackedView()
-        card.widthAnchor.constraint(equalToConstant: 512).isActive = true
-
-        let stack = NSStackView()
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 9
-        stack.edgeInsets = NSEdgeInsets(top: 14, left: 14, bottom: 14, right: 14)
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        card.addSubview(stack)
-
-        stack.addArrangedSubview(detailRow(title: "端口", value: "\(usage.port)"))
-        stack.addArrangedSubview(detailRow(title: "协议", value: usage.protocolName))
-        stack.addArrangedSubview(detailRow(title: "监听地址", value: usage.endpoint))
-        stack.addArrangedSubview(detailRow(title: "地址范围", value: usage.addressScope.displayName))
-        stack.addArrangedSubview(detailRow(title: "应用", value: usage.displayName))
-        stack.addArrangedSubview(detailRow(title: "命令", value: usage.command))
-        stack.addArrangedSubview(detailRow(title: "PID", value: "\(usage.pid)"))
-        stack.addArrangedSubview(detailRow(title: "用户", value: usage.user.isEmpty ? "未知" : usage.user))
-        stack.addArrangedSubview(sectionSeparator())
-        stack.addArrangedSubview(resourceRow(title: "CPU", field: .cpu))
-        stack.addArrangedSubview(resourceRow(title: "内存", field: .memory))
-        stack.addArrangedSubview(resourceRow(title: "虚拟内存", field: .virtualMemory))
-        stack.addArrangedSubview(resourceRow(title: "线程数", field: .threads))
-        stack.addArrangedSubview(resourceRow(title: "文件描述符", field: .openFiles))
-        stack.addArrangedSubview(resourceRow(title: "父进程", field: .parentPID))
-        stack.addArrangedSubview(resourceRow(title: "状态", field: .state))
-        stack.addArrangedSubview(resourceRow(title: "运行时长", field: .elapsed))
-        stack.addArrangedSubview(resourceRow(title: "启动命令", field: .commandLine))
-        stack.addArrangedSubview(sectionSeparator())
-        stack.addArrangedSubview(detailRow(title: "路径", value: usage.displayPath))
-        if !usage.executablePath.isEmpty, usage.executablePath != usage.displayPath {
-            stack.addArrangedSubview(detailRow(title: "可执行文件", value: usage.executablePath))
-        }
-
-        NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: card.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: card.trailingAnchor),
-            stack.topAnchor.constraint(equalTo: card.topAnchor),
-            stack.bottomAnchor.constraint(equalTo: card.bottomAnchor)
-        ])
-        return card
-    }
-
-    private func resourceRow(title: String, field: ResourceField) -> NSView {
-        let row = detailRow(title: title, value: "读取中...")
-        if let valueLabel = row.subviews.compactMap({ $0 as? NSTextField }).last {
-            resourceLabels[field] = valueLabel
-        }
-        return row
-    }
-
-    private func detailRow(title: String, value: String) -> NSView {
-        let row = NSView()
-        row.translatesAutoresizingMaskIntoConstraints = false
-
-        let titleLabel = NSTextField(labelWithString: title)
-        titleLabel.font = .systemFont(ofSize: 12, weight: .semibold)
-        titleLabel.textColor = .secondaryLabelColor
-        titleLabel.translatesAutoresizingMaskIntoConstraints = false
-
-        let valueLabel = NSTextField(wrappingLabelWithString: value)
-        valueLabel.font = .systemFont(ofSize: 12, weight: .regular)
-        valueLabel.textColor = .labelColor
-        valueLabel.isSelectable = true
-        valueLabel.lineBreakMode = .byTruncatingMiddle
-        valueLabel.maximumNumberOfLines = 2
-        valueLabel.translatesAutoresizingMaskIntoConstraints = false
-
-        row.addSubview(titleLabel)
-        row.addSubview(valueLabel)
-        NSLayoutConstraint.activate([
-            titleLabel.leadingAnchor.constraint(equalTo: row.leadingAnchor),
-            titleLabel.topAnchor.constraint(equalTo: row.topAnchor, constant: 1),
-            titleLabel.widthAnchor.constraint(equalToConstant: 78),
-
-            valueLabel.leadingAnchor.constraint(equalTo: titleLabel.trailingAnchor, constant: 12),
-            valueLabel.trailingAnchor.constraint(equalTo: row.trailingAnchor),
-            valueLabel.topAnchor.constraint(equalTo: row.topAnchor),
-            valueLabel.bottomAnchor.constraint(equalTo: row.bottomAnchor),
-
-            row.widthAnchor.constraint(equalToConstant: 484)
-        ])
-        return row
-    }
-
-    private func sectionSeparator() -> NSView {
-        let separator = MacAssistantUI.separator()
-        separator.widthAnchor.constraint(equalToConstant: 484).isActive = true
-        return separator
-    }
-
-    private func formattedCPU(_ value: Double?) -> String {
-        guard let value else { return "未知" }
-        return String(format: "%.1f%%", value)
-    }
-
-    private func formattedBytes(_ value: UInt64?) -> String {
-        guard let value else { return "未知" }
-        let formatter = ByteCountFormatter()
-        formatter.allowedUnits = [.useKB, .useMB, .useGB]
-        formatter.countStyle = .memory
-        return formatter.string(fromByteCount: Int64(value))
-    }
-
-    private func formattedCount(_ value: Int?) -> String {
-        guard let value else { return "未知" }
-        return "\(value)"
-    }
-
-    private func formattedPID(_ value: Int32?) -> String {
-        guard let value else { return "未知" }
-        return "\(value)"
-    }
-
-    private func buttonRow() -> NSView {
-        let row = NSView()
-        row.translatesAutoresizingMaskIntoConstraints = false
-        row.widthAnchor.constraint(equalToConstant: 512).isActive = true
-        row.heightAnchor.constraint(equalToConstant: 32).isActive = true
-
-        let closeButton = MacTextButton(title: "关闭", role: .primary)
-        closeButton.target = self
-        closeButton.action = #selector(closePressed)
-        closeButton.translatesAutoresizingMaskIntoConstraints = false
-        let closeAction = closeButton.glassAction()
-        row.addSubview(closeAction)
-
-        var constraints = [
-            closeAction.trailingAnchor.constraint(equalTo: row.trailingAnchor),
-            closeAction.centerYAnchor.constraint(equalTo: row.centerYAnchor),
-            closeAction.widthAnchor.constraint(greaterThanOrEqualToConstant: 86)
-        ]
-
-        if usage.pid != getpid() {
-            let revealButton = MacTextButton(title: "打开位置")
-            revealButton.target = self
-            revealButton.action = #selector(revealProcessLocation)
-            revealButton.translatesAutoresizingMaskIntoConstraints = false
-            revealButton.isEnabled = manager.locationURL(for: usage) != nil
-            row.addSubview(revealButton)
-
-            let copyKillButton = MacTextButton(title: "复制命令")
-            copyKillButton.target = self
-            copyKillButton.action = #selector(copyKillCommand)
-            copyKillButton.translatesAutoresizingMaskIntoConstraints = false
-            row.addSubview(copyKillButton)
-
-            let stopMethodPopup = MacSelectControl()
-            stopMethodPopup.isEnabled = usage.canRequestStop
-            stopMethodPopup.items = PortStopMethod.allCases.map(\.displayName)
-            stopMethodPopup.selectedIndex = PortStopMethod.allCases.firstIndex(of: .terminate) ?? 1
-            stopMethodPopup.toolTip = "正常退出风险最低，TERM 可清理，KILL 立即强制结束。"
-            stopMethodPopup.translatesAutoresizingMaskIntoConstraints = false
-            self.stopMethodPopup = stopMethodPopup
-            row.addSubview(stopMethodPopup)
-
-            let stopButton = MacTextButton(title: "停止运行", role: .destructive)
-            stopButton.isEnabled = usage.canRequestStop
-            stopButton.target = self
-            stopButton.action = #selector(stopPressed)
-            stopButton.translatesAutoresizingMaskIntoConstraints = false
-            self.stopButton = stopButton
-            row.addSubview(stopButton)
-            constraints.append(contentsOf: [
-                stopButton.trailingAnchor.constraint(equalTo: closeAction.leadingAnchor, constant: -10),
-                stopButton.centerYAnchor.constraint(equalTo: row.centerYAnchor),
-                stopButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 96),
-
-                stopMethodPopup.trailingAnchor.constraint(equalTo: stopButton.leadingAnchor, constant: -8),
-                stopMethodPopup.centerYAnchor.constraint(equalTo: row.centerYAnchor),
-                stopMethodPopup.widthAnchor.constraint(equalToConstant: 112),
-
-                copyKillButton.trailingAnchor.constraint(equalTo: stopMethodPopup.leadingAnchor, constant: -8),
-                copyKillButton.centerYAnchor.constraint(equalTo: row.centerYAnchor),
-                copyKillButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 82),
-
-                revealButton.trailingAnchor.constraint(equalTo: copyKillButton.leadingAnchor, constant: -8),
-                revealButton.centerYAnchor.constraint(equalTo: row.centerYAnchor),
-                revealButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 78)
-            ])
-        }
-
-        NSLayoutConstraint.activate(constraints)
-        return row
-    }
-
-    private func startRefreshing() {
-        guard refreshTimer == nil, window?.sheetParent != nil, isProcessAlive,
-              window?.occlusionState.contains(.visible) == true else { return }
-        updateResourceSnapshot()
-        let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
-            self?.updateResourceSnapshot()
-        }
-        timer.tolerance = 0.3
-        refreshTimer = timer
-        RunLoop.main.add(timer, forMode: .common)
-    }
-
-    private func updateResourceSnapshot() {
-        guard !isResourceSnapshotLoading else {
-            return
-        }
-        isResourceSnapshotLoading = true
-        resourceQueue.async { [weak self, usage, manager, baseline] in
-            let result = Result { try manager.resourceSnapshot(for: usage, previous: baseline) }
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.isResourceSnapshotLoading = false
-                guard self.window?.isVisible == true else { return }
-                switch result {
-                case .success(let (snapshot, baseline)):
-                    self.baseline = baseline
-                    self.isProcessAlive = true
-                    self.stopButton?.isEnabled = self.usage.canRequestStop
-                    self.stopMethodPopup?.isEnabled = self.usage.canRequestStop
-                    self.apply(snapshot: snapshot)
-                case .failure:
-                    self.refreshTimer?.invalidate()
-                    self.refreshTimer = nil
-                    self.isProcessAlive = false
-                    self.stopButton?.isEnabled = false
-                    self.stopMethodPopup?.isEnabled = false
-                    self.applyExitedState()
-                }
-            }
-        }
-    }
-
-    private func apply(snapshot: ProcessResourceSnapshot) {
-        resourceLabels[.cpu]?.stringValue = formattedCPU(snapshot.cpuPercent)
-        resourceLabels[.memory]?.stringValue = formattedBytes(snapshot.residentMemoryBytes)
-        resourceLabels[.virtualMemory]?.stringValue = formattedBytes(snapshot.virtualMemoryBytes)
-        resourceLabels[.threads]?.stringValue = formattedCount(snapshot.threadCount)
-        resourceLabels[.openFiles]?.stringValue = formattedCount(snapshot.openFileCount)
-        resourceLabels[.parentPID]?.stringValue = formattedPID(snapshot.parentPID)
-        resourceLabels[.state]?.stringValue = snapshot.state.isEmpty ? "未知" : snapshot.state
-        resourceLabels[.elapsed]?.stringValue = snapshot.elapsedTime.isEmpty ? "未知" : snapshot.elapsedTime
-        resourceLabels[.commandLine]?.stringValue = snapshot.commandLine.isEmpty ? "未知" : snapshot.commandLine
-    }
-
-    private func applyExitedState() {
-        resourceLabels[.cpu]?.stringValue = "进程已退出"
-        resourceLabels[.memory]?.stringValue = "进程已退出"
-        resourceLabels[.virtualMemory]?.stringValue = "进程已退出"
-        resourceLabels[.threads]?.stringValue = "进程已退出"
-        resourceLabels[.openFiles]?.stringValue = "进程已退出"
-        resourceLabels[.parentPID]?.stringValue = "进程已退出"
-        resourceLabels[.state]?.stringValue = "进程已退出"
-        resourceLabels[.elapsed]?.stringValue = "进程已退出"
-        resourceLabels[.commandLine]?.stringValue = "进程已退出"
-    }
-
-    @objc private func closePressed() {
-        response = .close
-        closeSheet()
-    }
-
-    @objc private func stopPressed() {
-        guard isProcessAlive else { return }
-        let index = stopMethodPopup?.selectedIndex ?? PortStopMethod.allCases.firstIndex(of: .terminate) ?? 1
-        let method = PortStopMethod.allCases.indices.contains(index) ? PortStopMethod.allCases[index] : .terminate
-        response = .stop(method)
-        closeSheet()
-    }
-
-    func windowWillClose(_ notification: Notification) {
-        refreshTimer?.invalidate()
-        refreshTimer = nil
-        isResourceSnapshotLoading = false
-    }
-
-    @objc private func copyKillCommand() {
-        let index = stopMethodPopup?.selectedIndex ?? PortStopMethod.allCases.firstIndex(of: .terminate) ?? 1
-        let method = PortStopMethod.allCases.indices.contains(index) ? PortStopMethod.allCases[index] : .terminate
-        guard let command = manager.shellKillCommand(pid: usage.pid, method: method) else {
-            showInlineAlert(title: "无法复制命令", message: "正常退出不是 shell kill 命令，请选择 TERM 或 KILL。")
-            return
-        }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(command, forType: .string)
-        MacAssistantNotifier.notify(title: "已复制端口命令", message: command)
-    }
-
-    @objc private func revealProcessLocation() {
-        guard let url = manager.locationURL(for: usage) else {
-            showInlineAlert(title: "找不到进程位置", message: usage.displayPath)
-            return
-        }
-        NSWorkspace.shared.activateFileViewerSelecting([url])
-    }
-
-    private func showInlineAlert(title: String, message: String) {
-        let alert = NSAlert()
-        alert.messageText = title
-        alert.informativeText = message
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: "好")
-        if let window {
-            alert.beginSheetModal(for: window)
-        } else {
-            alert.runModal()
-        }
-    }
-
-    private func closeSheet() {
-        refreshTimer?.invalidate()
-        refreshTimer = nil
-        if let window { window.sheetParent?.endSheet(window) }
-    }
-}
-
-private enum ResourceField: Hashable {
-    case cpu
-    case memory
-    case virtualMemory
-    case threads
-    case openFiles
-    case parentPID
-    case state
-    case elapsed
-    case commandLine
 }

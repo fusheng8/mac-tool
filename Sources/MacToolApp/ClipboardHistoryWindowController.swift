@@ -3,8 +3,8 @@ import ApplicationServices
 import Foundation
 import QuickLookUI
 
-final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanelDataSource, QLPreviewPanelDelegate {
-    private enum Layout {
+final class ClipboardHistoryWindowController: NSWindowController, @preconcurrency QLPreviewPanelDataSource, QLPreviewPanelDelegate {
+    enum Layout {
         static let defaultSize = NSSize(width: 352, height: 632)
         static let minSize = NSSize(width: 300, height: 420)
         static let previewSize = NSSize(width: 760, height: 620)
@@ -20,13 +20,14 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
         var title: String { ["全部", "文本", "图片", "收藏"][rawValue] }
     }
 
-    private let controller: ClipboardHistoryController
-    private let searchField = MacSearchField()
+    let controller: ClipboardHistoryController
+    let searchField = MacSearchField()
     private let filters = MacPillSelector(Filter.allCases.map(\.title), grouped: false)
     private let clearButton = MacIconButton(symbolName: "ellipsis")
     private let pinButton = MacIconButton(symbolName: "pin")
     private let listScrollView = ClipboardResultsScrollView()
     private let listStack = NSStackView()
+    private let recordingLabel = MacAssistantUI.caption("", size: 10)
     private let footerCountLabel = NSTextField(labelWithString: "")
     private let previewButton = MacTextButton(title: "预览", role: .plain)
     private let pasteButton = MacTextButton(title: "粘贴", role: .primary)
@@ -40,7 +41,7 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
     private let searchQueue = DispatchQueue(label: "com.fusheng.mac-tool.clipboard.search", qos: .userInitiated)
     private var selectedFilter = Filter.all
     private var selectedApplication: String?
-    private var selectedItemID: UUID?
+    var selectedItemID: UUID?
     private var displayedItems: [ClipboardHistoryItem] = []
     private var searchResults: [ClipboardHistoryItem] = []
     private var rowViewsByID: [UUID: ClipboardHistoryRowView] = [:]
@@ -53,13 +54,13 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
     private var renderedRange: Range<Int> = 0..<0
     private var shortcutHintedItemIDs = Set<UUID>()
     private var isPinned = false
-    private var quickLookItem: ClipboardQuickLookItem?
-    private var quickLookCleanupURL: URL?
-    private var previewPanel: NSPanel?
-    private weak var imagePreview: ClipboardPreviewImageView?
-    private var preferredPreviewHeight = Layout.previewSize.height
-    private var previewedItemID: UUID?
-    private var quickLookKeyMonitor: Any?
+    var quickLookItem: ClipboardQuickLookItem?
+    var quickLookCleanupURL: URL?
+    var previewPanel: NSPanel?
+    weak var imagePreview: ClipboardPreviewImageView?
+    var preferredPreviewHeight = Layout.previewSize.height
+    var previewedItemID: UUID?
+    var quickLookKeyMonitor: Any?
     private var ignoreOutsideClicksUntil: TimeInterval = 0
 
     init(controller: ClipboardHistoryController) {
@@ -99,12 +100,6 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
                 name: name, object: nil)
         }
         buildUI()
-    }
-
-    deinit {
-        NotificationCenter.default.removeObserver(self)
-        NSWorkspace.shared.notificationCenter.removeObserver(self)
-        searchTask?.cancel()
     }
 
     required init?(coder: NSCoder) {
@@ -341,7 +336,10 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
         footerCountLabel.lineBreakMode = .byTruncatingTail
         footerCountLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let divider = MacAssistantUI.separator()
-        [previewButton, footerCountLabel, pasteButton, divider].forEach { footer.addSubview($0) }
+        recordingLabel.translatesAutoresizingMaskIntoConstraints = false
+        recordingLabel.lineBreakMode = .byTruncatingTail
+        recordingLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        [previewButton, recordingLabel, footerCountLabel, pasteButton, divider].forEach { footer.addSubview($0) }
         NSLayoutConstraint.activate([
             footer.heightAnchor.constraint(equalToConstant: 52),
             divider.leadingAnchor.constraint(equalTo: footer.leadingAnchor, constant: 14),
@@ -355,7 +353,11 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
             footerCountLabel.centerXAnchor.constraint(equalTo: footer.centerXAnchor),
             footerCountLabel.leadingAnchor.constraint(greaterThanOrEqualTo: previewButton.trailingAnchor, constant: 4),
             footerCountLabel.trailingAnchor.constraint(lessThanOrEqualTo: pasteButton.leadingAnchor, constant: -4),
-            footerCountLabel.centerYAnchor.constraint(equalTo: footer.centerYAnchor)
+            footerCountLabel.centerYAnchor.constraint(equalTo: footer.centerYAnchor, constant: -6),
+            recordingLabel.centerXAnchor.constraint(equalTo: footer.centerXAnchor),
+            recordingLabel.leadingAnchor.constraint(greaterThanOrEqualTo: previewButton.trailingAnchor, constant: 4),
+            recordingLabel.trailingAnchor.constraint(lessThanOrEqualTo: pasteButton.leadingAnchor, constant: -4),
+            recordingLabel.topAnchor.constraint(equalTo: footerCountLabel.bottomAnchor, constant: 1)
         ])
         return footer
     }
@@ -618,6 +620,7 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
                 self?.controller.ensureThumbnail(for: selected, completion: completion)
             }
         )
+        row.extendMenu = { [weak self] menu, item in self?.extendMenu(menu, item: item) }
         return row
     }
 
@@ -629,8 +632,9 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
     private func updateFooter() {
         let config = controller.configuration
         let filtered = !searchField.text.isEmpty || selectedApplication != nil || selectedFilter != .all
-        let prefix = !config.enabled ? "未启用 · " : config.recordingPaused ? "已暂停 · " : ""
-        footerCountLabel.stringValue = isSearching ? "正在搜索…" : prefix + (filtered ? "匹配 " : "共 ") + "\(displayedItems.count) 条"
+        recordingLabel.stringValue = controller.recordingStatus
+        recordingLabel.toolTip = controller.recordingStatus
+        footerCountLabel.stringValue = isSearching ? "正在搜索…" : (filtered ? "匹配 " : "共 ") + "\(displayedItems.count) 条"
         let preview = config.shortcuts.binding(for: .quickLook)
         let paste = config.shortcuts.binding(for: .pasteSelected)
         let editing = window?.firstResponder === searchField && !searchField.text.isEmpty
@@ -688,7 +692,7 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
             self.rebuildList()
         }
         let snapshot = controller.history
-        let task = DispatchWorkItem { [weak self] in
+        let task = DispatchWorkItem { @Sendable [weak self] in
             let matches = ClipboardHistoryStore.matching(snapshot, query: query, limit: snapshot.count)
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.searchID == id else { return }
@@ -741,7 +745,30 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
     }
 
     @objc private func showClearMenu() {
+        guard !controller.isLoadingHistory else { return }
         let menu = NSMenu()
+        if controller.canUndoDelete {
+            menu.addAction("撤销上次删除") { [weak self] in self?.controller.undoDelete() }
+        }
+        if !controller.queue.isEmpty {
+            menu.addAction("按顺序粘贴 \(controller.queue.count) 条") { [weak self] in self?.controller.pasteQueue() }
+            menu.addAction("清空粘贴队列") { [weak self] in self?.controller.queue.removeAll() }
+        }
+        menu.addAction("新建常用片段…") { [weak self] in
+            guard let values = MacDialog.input("新建常用片段", fields: [("分组", "常用"), ("片段内容", "")]), !values[1].isEmpty else { return }
+            var record = ClipboardHistoryItem(sourceApplicationName: "常用片段", sourceBundleIdentifier: "local.snippet", plainText: values[1],
+                previewText: String(values[1].prefix(220)), storedTypes: [.init(type: NSPasteboard.PasteboardType.string.rawValue, data: Data(values[1].utf8))], isFavorite: true)
+            record.group = String(values[0].prefix(50))
+            self?.controller.addRecord(record)
+        }
+        let groups = NSMenu()
+        for name in Set(controller.history.filter(\.isFavorite).compactMap(\.group)).sorted() where !name.isEmpty {
+            groups.addAction(name) { [weak self] in
+                self?.selectFilter(.favorites)
+                self?.searchField.text = "group:" + name
+            }
+        }
+        if !groups.items.isEmpty { menu.addItem(withTitle: "收藏分组", action: nil, keyEquivalent: "").submenu = groups }
         let sources = NSMenu()
         sources.addAction("全部应用") { [weak self] in self?.selectFilter(.all) }
         sources.items.last?.state = selectedApplication == nil ? .on : .off
@@ -759,11 +786,12 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
         clearUnfavorited.isEnabled = controller.history.contains { !$0.isFavorite }
         menu.addItem(clearUnfavorited)
 
+        let counts = controller.unfavoritedCounts
         for kind in ClipboardContentKind.allCases {
             let item = NSMenuItem(title: "清理\(kind.title)", action: #selector(clearKindItems(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = kind.rawValue
-            item.isEnabled = controller.countItems(kind: kind) > 0
+            item.isEnabled = counts[kind, default: 0] > 0
             menu.addItem(item)
         }
 
@@ -792,7 +820,7 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
               let kind = ClipboardContentKind(rawValue: rawValue) else {
             return
         }
-        let count = controller.countItems(kind: kind)
+        let count = controller.unfavoritedCounts[kind, default: 0]
         guard count > 0 else { return }
         let alert = NSAlert()
         alert.messageText = "清理\(kind.title)记录？"
@@ -862,7 +890,7 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
         }
     }
 
-    private func emptyState(title: String, detail: String, symbolName: String) -> NSView {
+    func emptyState(title: String, detail: String, symbolName: String) -> NSView {
         let view = NSView()
         view.translatesAutoresizingMaskIntoConstraints = false
         view.heightAnchor.constraint(equalToConstant: 210).isActive = true
@@ -902,7 +930,7 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
         return view
     }
 
-    private func handleKeyDown(_ event: NSEvent) -> Bool {
+    func handleKeyDown(_ event: NSEvent) -> Bool {
         // Let the original event reach the input method without invoking panel actions.
         guard !searchField.hasMarkedText() else { return false }
         let flags = event.modifierFlags.intersection([.command, .shift, .control, .option])
@@ -1062,7 +1090,7 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
         }
     }
 
-    private func shortcut(_ shortcut: ClipboardShortcut, matches event: NSEvent) -> Bool {
+    func shortcut(_ shortcut: ClipboardShortcut, matches event: NSEvent) -> Bool {
         let binding = controller.configuration.shortcuts.binding(for: shortcut)
         guard binding.enabled,
               HotKeyFormatter.carbonModifiers(from: event.modifierFlags) == binding.hotKey.carbonModifiers else {
@@ -1071,7 +1099,7 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
         return keyCode(UInt32(event.keyCode), matches: binding.hotKey.keyCode)
     }
 
-    private func keyCode(_ eventKeyCode: UInt32, matches shortcutKeyCode: UInt32) -> Bool {
+    func keyCode(_ eventKeyCode: UInt32, matches shortcutKeyCode: UInt32) -> Bool {
         if eventKeyCode == shortcutKeyCode {
             return true
         }
@@ -1228,601 +1256,16 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
             .map(\.item)
     }
 
-    private func selectedItem() -> ClipboardHistoryItem? {
+    func selectedItem() -> ClipboardHistoryItem? {
         let items = displayedItems
         validateSelection(in: items)
         guard let selectedItemID else { return nil }
         return items.first { $0.id == selectedItemID }
     }
 
-    private func toggleQuickLookPreview() -> Bool {
-        if previewPanel?.isVisible == true {
-            guard previewedItemID == selectedItemID else {
-                return showQuickLookPreview()
-            }
-            closeQuickLookPreview()
-            return true
-        }
-
-        return showQuickLookPreview()
-    }
-
-    private func showQuickLookPreview() -> Bool {
-        guard let item = selectedItem() else {
-            AppLogger.shared.error("剪贴板快速预览失败：没有选中记录")
-            return false
-        }
-        guard let previewURL = makeQuickLookURL(for: item) else {
-            AppLogger.shared.error("剪贴板快速预览失败：无法生成预览文件，item=\(item.id)")
-            return false
-        }
-
-        quickLookItem = ClipboardQuickLookItem(
-            id: item.id,
-            url: previewURL,
-            title: quickLookTitle(for: item)
-        )
-        previewedItemID = item.id
-
-        let panel = previewPanel ?? makePreviewPanel()
-        previewPanel = panel
-        panel.contentView = makePreviewContentView(for: item, url: previewURL)
-        panel.setFrame(currentPreviewFrame(), display: true)
-        let wasOpen = panel.isVisible
-        panel.orderFrontRegardless()
-        if let content = panel.contentView {
-            MacMotion.appear(content, x: wasOpen ? 0 : 10, duration: wasOpen ? 0.12 : 0.19)
-        }
-        return true
-    }
-
-    private func closeQuickLookPreview() {
-        if QLPreviewPanel.sharedPreviewPanelExists(), let panel = QLPreviewPanel.shared(), panel.isVisible {
-            panel.orderOut(nil)
-        }
-        previewPanel?.orderOut(nil)
-        clearQuickLookPreviewState()
-    }
-
-    private func clearQuickLookPreviewState() {
-        quickLookItem = nil
-        previewedItemID = nil
-        if previewPanel?.isVisible != true { previewPanel?.contentView = nil }
-        if let quickLookKeyMonitor {
-            NSEvent.removeMonitor(quickLookKeyMonitor)
-            self.quickLookKeyMonitor = nil
-        }
-        cleanupQuickLookFile()
-    }
-
-    private func makePreviewPanel() -> NSPanel {
-        let panel = ClipboardPanel(
-            contentRect: NSRect(origin: .zero, size: Layout.previewSize),
-            styleMask: [.titled, .fullSizeContentView, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        panel.titleVisibility = .hidden
-        panel.titlebarAppearsTransparent = true
-        panel.backgroundColor = .clear
-        panel.isOpaque = false
-        panel.isFloatingPanel = true
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
-        panel.level = Layout.panelLevel
-        panel.hidesOnDeactivate = false
-        panel.onKeyDown = { [weak self] event in
-            self?.handleKeyDown(event) ?? false
-        }
-        panel.onOrderOut = { [weak self, weak panel] in
-            guard let panel, self?.previewPanel === panel else { return }
-            self?.clearQuickLookPreviewState()
-        }
-        return panel
-    }
-
-    private func currentPreviewFrame() -> NSRect {
-        let sourceFrame = window?.frame ?? NSRect(origin: NSEvent.mouseLocation, size: Layout.defaultSize)
-        let screen = window?.screen
-            ?? NSScreen.screens.first { NSMouseInRect(sourceFrame.origin, $0.frame, false) }
-            ?? NSScreen.main
-        let visibleFrame = screen?.visibleFrame ?? sourceFrame
-        return Self.previewFrame(in: visibleFrame, beside: sourceFrame, preferredHeight: preferredPreviewHeight,
-                                 pixels: imagePreview?.pixels, backing: screen?.backingScaleFactor ?? 1)
-    }
-
-    static func previewFrame(in visible: NSRect, beside history: NSRect, preferredHeight: CGFloat = 620,
-                             pixels: NSSize? = nil, backing: CGFloat = 1) -> NSRect {
-        let safe = visible.insetBy(dx: min(20, visible.width * 0.04), dy: min(20, visible.height * 0.04))
-        let left = history.minX - safe.minX - 18
-        let right = safe.maxX - history.maxX - 18
-        let room = min(safe.width, max(left, right))
-        let adjacent = room >= 480
-        let available = adjacent ? room : safe.width
-        var width = min(Layout.previewSize.width, available)
-        var height = min(preferredHeight, safe.height)
-        if let pixels, pixels.width > 0, pixels.height > 0 {
-            let w = pixels.width / max(1, backing), h = pixels.height / max(1, backing)
-            let limit = min(available, 1180)
-            let maxHeight = min(920, safe.height)
-            let scale = min(1, max(1, limit - 36) / w, max(1, maxHeight - 100) / h)
-            width = min(limit, max(480, ceil(w * scale) + 36))
-            height = min(maxHeight, max(204, ceil(h * scale) + 100))
-        }
-        let x = adjacent ? (left >= right ? history.minX - 18 - width : history.maxX + 18) : safe.midX - width / 2
-        let y = (adjacent ? history.midY : safe.midY) - height / 2
-        return NSRect(x: min(max(safe.minX, x), safe.maxX - width).rounded(),
-                      y: min(max(safe.minY, y), safe.maxY - height).rounded(), width: width, height: height)
-    }
-
-    func makePreviewContentView(for item: ClipboardHistoryItem, url: URL) -> NSView {
-        let root = LayerBackedView()
-        let descriptor = ClipboardPreviewSupport.descriptor(
-            for: item,
-            previewURL: url,
-            structuredTextLimitBytes: controller.configuration.structuredPreviewLimitBytes
-        )
-        let body = makePreviewBody(descriptor: descriptor, url: url, item: item)
-        imagePreview = body as? ClipboardPreviewImageView
-        switch descriptor.kind {
-        case .url:
-            preferredPreviewHeight = 232
-        case .file:
-            preferredPreviewHeight = min(Layout.previewSize.height, max(164, 94 + CGFloat((body as? ClipboardPreviewFileListView)?.rowCount ?? 1) * 62))
-        case .table:
-            preferredPreviewHeight = min(Layout.previewSize.height, max(168, 66 + CGFloat(descriptor.tableRows.count) * 30))
-        case .text, .code, .json:
-            let sample = String((descriptor.displayText ?? "").prefix(1600))
-            let lines = sample.split(separator: "\n", omittingEmptySubsequences: false)
-                .reduce(0) { $0 + max(1, ($1.utf8.count + 73) / 74) }
-            preferredPreviewHeight = min(Layout.previewSize.height, max(158, 104 + CGFloat(lines) * 23))
-        default:
-            preferredPreviewHeight = Layout.previewSize.height
-        }
-        let header = makePreviewHeader(descriptor: descriptor)
-        root.addSubview(header)
-        root.addSubview(body)
-        let inset: CGFloat = [.image, .file, .url].contains(descriptor.kind) ? 18 : 0
-        NSLayoutConstraint.activate([
-            header.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            header.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            header.topAnchor.constraint(equalTo: root.topAnchor),
-            body.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: inset),
-            body.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -inset),
-            body.topAnchor.constraint(equalTo: header.bottomAnchor, constant: inset),
-            body.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -inset)
-        ])
-        let panel = MacGlassSurface(root, placement: .panel)
-        panel.translatesAutoresizingMaskIntoConstraints = true
-        return panel
-    }
-
-    @objc private func dismissPreview() {
-        closeQuickLookPreview()
-        if window?.isVisible == true { window?.makeKey() }
-    }
-
-    private func makePreviewHeader(descriptor: ClipboardPreviewDescriptor) -> NSView {
-        let header = LayerBackedView()
-        let icon = NSImageView(image: MacAssistantUI.symbol(descriptor.symbolName, pointSize: 20) ?? NSImage())
-        icon.contentTintColor = descriptor.tintColor
-        icon.translatesAutoresizingMaskIntoConstraints = false
-        let title = MacAssistantUI.title(descriptor.title, size: 15)
-        var details = descriptor.details.filter { !descriptor.title.hasPrefix($0) }
-        if let pixels = imagePreview?.pixels {
-            let size = "\(Int(pixels.width)) × \(Int(pixels.height))"
-            if details.first?.range(of: #"^\d+x\d+$"#, options: .regularExpression) != nil { details[0] = size }
-            else { details.insert(size, at: 0) }
-        }
-        let subtitle = MacAssistantUI.title(details.joined(separator: "  ·  "), size: 12, weight: .regular)
-        subtitle.textColor = .secondaryLabelColor
-        subtitle.toolTip = subtitle.stringValue
-        for label in [title, subtitle] {
-            label.lineBreakMode = .byTruncatingTail
-            label.maximumNumberOfLines = 1
-            label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        }
-        let close = MacIconButton(symbolName: "xmark")
-        close.style = .subtle
-        close.toolTip = "关闭预览  Esc"
-        close.setAccessibilityLabel("关闭预览")
-        close.target = self
-        close.action = #selector(dismissPreview)
-        let divider = MacAssistantUI.separator()
-        [icon, title, subtitle, close, divider].forEach(header.addSubview)
-        var trailing = close.leadingAnchor
-        if let controls = imagePreview?.controls {
-            header.addSubview(controls)
-            NSLayoutConstraint.activate([
-                controls.trailingAnchor.constraint(equalTo: close.leadingAnchor, constant: -12),
-                controls.centerYAnchor.constraint(equalTo: header.centerYAnchor)
-            ])
-            trailing = controls.leadingAnchor
-        }
-        NSLayoutConstraint.activate([
-            header.heightAnchor.constraint(equalToConstant: 64),
-            icon.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 19),
-            icon.centerYAnchor.constraint(equalTo: header.centerYAnchor),
-            icon.widthAnchor.constraint(equalToConstant: 24),
-            title.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 12),
-            title.bottomAnchor.constraint(equalTo: header.centerYAnchor),
-            title.trailingAnchor.constraint(lessThanOrEqualTo: trailing, constant: -8),
-            subtitle.leadingAnchor.constraint(equalTo: title.leadingAnchor),
-            subtitle.topAnchor.constraint(equalTo: header.centerYAnchor, constant: 2),
-            subtitle.trailingAnchor.constraint(lessThanOrEqualTo: trailing, constant: -8),
-            close.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: -14),
-            close.centerYAnchor.constraint(equalTo: header.centerYAnchor),
-            divider.leadingAnchor.constraint(equalTo: header.leadingAnchor),
-            divider.trailingAnchor.constraint(equalTo: header.trailingAnchor),
-            divider.bottomAnchor.constraint(equalTo: header.bottomAnchor)
-        ])
-        return header
-    }
-
-    private func makePreviewBody(descriptor: ClipboardPreviewDescriptor, url: URL, item: ClipboardHistoryItem) -> NSView {
-        let previewView: NSView
-        switch descriptor.kind {
-        case .image:
-            previewView = ClipboardPreviewImageView(image: NSImage(contentsOf: url))
-                ?? ClipboardPreviewBody.emptyState(title: "无法显示图片", message: "图片数据不完整或格式不受支持", symbolName: "photo")
-        case .richText:
-            if let richText = richTextPreviewAttributedString(for: item) {
-                previewView = makeAttributedPreviewView(
-                    attributedString: readablePreviewAttributedString(
-                        richText,
-                        defaultFont: textPreviewFont(codeLike: false),
-                        lineSpacing: 4,
-                        paragraphSpacing: 8
-                    )
-                )
-            } else {
-                previewView = ClipboardPreviewTextView(text: descriptor.displayText ?? "", mode: .plain)
-            }
-        case .json:
-            previewView = ClipboardPreviewTextView(
-                text: descriptor.formattedJSON ?? descriptor.displayText ?? "",
-                mode: .code,
-                showsLineNumbers: true
-            )
-        case .markdown:
-            previewView = makeAttributedPreviewView(attributedString: markdownPreviewAttributedString(descriptor.displayText ?? ""))
-        case .url:
-            if let url = descriptor.url {
-                previewView = ClipboardPreviewURLCardView(url: url)
-            } else {
-                previewView = ClipboardPreviewTextView(text: descriptor.displayText ?? "", mode: .plain)
-            }
-        case .code:
-            previewView = ClipboardPreviewTextView(
-                text: descriptor.displayText ?? "",
-                mode: .code,
-                showsLineNumbers: true
-            )
-        case .table:
-            previewView = ClipboardPreviewTableView(rows: descriptor.tableRows)
-        case .file:
-            previewView = ClipboardPreviewFileListView(items: previewFileItems(for: item, fallbackURL: url))
-        case .text:
-            previewView = ClipboardPreviewTextView(text: descriptor.displayText ?? "", mode: .plain)
-        }
-
-        previewView.translatesAutoresizingMaskIntoConstraints = false
-        return previewView
-    }
-
-    private func previewFileItems(for item: ClipboardHistoryItem, fallbackURL: URL) -> [ClipboardPreviewFileListView.Item] {
-        var paths = item.metadata.sourcePaths
-        if paths.isEmpty {
-            let textPaths = normalizedPreviewText(item.plainText)
-                .components(separatedBy: .newlines)
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { $0.hasPrefix("/") || $0.hasPrefix("file://") }
-            paths = textPaths
-        }
-        if paths.isEmpty, fallbackURL.isFileURL, fallbackURL != quickLookCleanupURL {
-            paths = [fallbackURL.path]
-        }
-        return paths.map { path in
-            if path.hasPrefix("file://"), let url = URL(string: path) {
-                return ClipboardPreviewFileListView.Item(url: url)
-            }
-            return ClipboardPreviewFileListView.Item(path: path)
-        }
-    }
-
-    private func makeAttributedPreviewView(attributedString: NSAttributedString) -> NSView {
-        let scrollView = NSScrollView()
-        scrollView.drawsBackground = false
-        scrollView.hasVerticalScroller = true
-        scrollView.hasHorizontalScroller = false
-        scrollView.autohidesScrollers = true
-        scrollView.borderType = .noBorder
-        scrollView.translatesAutoresizingMaskIntoConstraints = false
-
-        let textView = NSTextView()
-        textView.isEditable = false
-        textView.isSelectable = true
-        textView.drawsBackground = false
-        textView.textContainerInset = NSSize(width: 21, height: 18)
-        textView.textContainer?.lineFragmentPadding = 0
-        textView.textContainer?.widthTracksTextView = true
-        textView.isHorizontallyResizable = false
-        textView.isVerticallyResizable = true
-        textView.autoresizingMask = [.width]
-        textView.minSize = NSSize(width: 0, height: scrollView.contentSize.height)
-        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-        textView.textContainer?.containerSize = NSSize(width: scrollView.contentSize.width, height: CGFloat.greatestFiniteMagnitude)
-        textView.textStorage?.setAttributedString(attributedString)
-        scrollView.documentView = textView
-
-        return scrollView
-    }
-
-    private func readablePreviewAttributedString(
-        _ attributedString: NSAttributedString,
-        defaultFont: NSFont,
-        lineSpacing: CGFloat,
-        paragraphSpacing: CGFloat
-    ) -> NSAttributedString {
-        let mutable = NSMutableAttributedString(attributedString: attributedString)
-        let fullRange = NSRange(location: 0, length: mutable.length)
-        guard fullRange.length > 0 else { return mutable }
-
-        let paragraphStyle = NSMutableParagraphStyle()
-        paragraphStyle.lineBreakMode = .byWordWrapping
-        paragraphStyle.lineSpacing = lineSpacing
-        paragraphStyle.paragraphSpacing = paragraphSpacing
-        mutable.addAttribute(.foregroundColor, value: NSColor.labelColor, range: fullRange)
-        mutable.addAttribute(.paragraphStyle, value: paragraphStyle, range: fullRange)
-        mutable.enumerateAttribute(.font, in: fullRange) { value, range, _ in
-            guard value == nil else { return }
-            mutable.addAttribute(.font, value: defaultFont, range: range)
-        }
-        return mutable
-    }
-
-    private func markdownPreviewAttributedString(_ text: String) -> NSAttributedString {
-        let normalized = normalizedPreviewText(text)
-        let result = NSMutableAttributedString()
-        let baseFont = NSFont.systemFont(ofSize: 14, weight: .regular)
-        let codeFont = NSFont.monospacedSystemFont(ofSize: 12.5, weight: .regular)
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.lineSpacing = 4
-        paragraph.paragraphSpacing = 8
-        paragraph.lineBreakMode = .byWordWrapping
-
-        var isCodeBlock = false
-        for rawLine in normalized.components(separatedBy: .newlines) {
-            let line = rawLine.trimmingCharacters(in: .whitespaces)
-            if line.hasPrefix("```") {
-                isCodeBlock.toggle()
-                continue
-            }
-
-            let attributes: [NSAttributedString.Key: Any]
-            let displayLine: String
-            if isCodeBlock {
-                displayLine = rawLine
-                attributes = [
-                    .font: codeFont,
-                    .foregroundColor: NSColor.labelColor,
-                    .backgroundColor: NSColor.labelColor.withAlphaComponent(0.04),
-                    .paragraphStyle: paragraph
-                ]
-            } else if line.hasPrefix("# ") {
-                displayLine = String(line.dropFirst(2))
-                attributes = [
-                    .font: NSFont.systemFont(ofSize: 20, weight: .bold),
-                    .foregroundColor: NSColor.labelColor,
-                    .paragraphStyle: paragraph
-                ]
-            } else if line.hasPrefix("## ") {
-                displayLine = String(line.dropFirst(3))
-                attributes = [
-                    .font: NSFont.systemFont(ofSize: 17, weight: .semibold),
-                    .foregroundColor: NSColor.labelColor,
-                    .paragraphStyle: paragraph
-                ]
-            } else if line.hasPrefix("- ") || line.hasPrefix("* ") {
-                displayLine = "• " + line.dropFirst(2)
-                attributes = [
-                    .font: baseFont,
-                    .foregroundColor: NSColor.labelColor,
-                    .paragraphStyle: paragraph
-                ]
-            } else if line.hasPrefix("> ") {
-                displayLine = String(line.dropFirst(2))
-                attributes = [
-                    .font: NSFont.systemFont(ofSize: 14, weight: .regular),
-                    .foregroundColor: NSColor.secondaryLabelColor,
-                    .paragraphStyle: paragraph
-                ]
-            } else {
-                displayLine = rawLine
-                attributes = [
-                    .font: baseFont,
-                    .foregroundColor: NSColor.labelColor,
-                    .paragraphStyle: paragraph
-                ]
-            }
-
-            result.append(NSAttributedString(string: displayLine + "\n", attributes: attributes))
-        }
-
-        return result.length == 0
-            ? NSAttributedString(string: normalized, attributes: [.font: baseFont, .foregroundColor: NSColor.labelColor, .paragraphStyle: paragraph])
-            : result
-    }
-
-    private func richTextPreviewAttributedString(for item: ClipboardHistoryItem) -> NSAttributedString? {
-        for storedType in controller.storedTypes(for: item) {
-            let type = storedType.type.lowercased()
-            if type.contains("html"),
-               let attributed = previewAttributedString(
-                from: storedType.data,
-                documentType: .html
-               ) {
-                return attributed
-            }
-            if type.contains("rtf"),
-               let attributed = previewAttributedString(
-                from: storedType.data,
-                documentType: .rtf
-               ) {
-                return attributed
-            }
-        }
-        return nil
-    }
-
-    private func previewAttributedString(
-        from data: Data,
-        documentType: NSAttributedString.DocumentType
-    ) -> NSAttributedString? {
-        let encodings: [String.Encoding?] = documentType == .html ? [.utf8, .utf16, nil] : [nil]
-        for encoding in encodings {
-            var options: [NSAttributedString.DocumentReadingOptionKey: Any] = [
-                .documentType: documentType
-            ]
-            if let encoding {
-                options[.characterEncoding] = encoding.rawValue
-            }
-            if let attributed = try? NSAttributedString(
-                data: data,
-                options: options,
-                documentAttributes: nil
-            ), !normalizedPreviewText(attributed.string).isEmpty {
-                return attributed
-            }
-        }
-        return nil
-    }
-
-    private func textPreviewFont(codeLike: Bool) -> NSFont {
-        if codeLike {
-            return .monospacedSystemFont(ofSize: 12.5, weight: .regular)
-        }
-        return .systemFont(ofSize: 14, weight: .regular)
-    }
-
-    private func normalizedPreviewText(_ text: String) -> String {
-        text
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private func installQuickLookKeyMonitor() {
-        guard quickLookKeyMonitor == nil else { return }
-        quickLookKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard self?.searchField.hasMarkedText() != true else { return event }
-            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            if event.keyCode == 49,
-               flags.isEmpty,
-               QLPreviewPanel.sharedPreviewPanelExists(),
-               QLPreviewPanel.shared()?.isVisible == true {
-                self?.closeQuickLookPreview()
-                return nil
-            }
-            return event
-        }
-    }
-
-    private func makeQuickLookURL(for item: ClipboardHistoryItem) -> URL? {
-        cleanupQuickLookFile()
-
-        if let path = item.metadata.sourcePaths.first,
-           FileManager.default.fileExists(atPath: path) {
-            return URL(fileURLWithPath: path)
-        }
-
-        guard let directory = makeQuickLookDirectory() else { return nil }
-        if let imageData = quickLookImageData(for: item) {
-            let url = directory.appendingPathComponent("\(item.id.uuidString).\(imageData.fileExtension)")
-            do {
-                try imageData.data.write(to: url, options: .atomic)
-                quickLookCleanupURL = url
-                return url
-            } catch {
-                AppLogger.shared.error("剪贴板预览图片写入失败：\(error.localizedDescription)")
-                return nil
-            }
-        }
-
-        let text = item.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? item.previewText
-            : item.plainText
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-
-        let url = directory.appendingPathComponent("\(item.id.uuidString).txt")
-        do {
-            try trimmed.write(to: url, atomically: true, encoding: .utf8)
-            quickLookCleanupURL = url
-            return url
-        } catch {
-            AppLogger.shared.error("剪贴板预览文本写入失败：\(error.localizedDescription)")
-            return nil
-        }
-    }
-
-    private func makeQuickLookDirectory() -> URL? {
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("mac-tool-clipboard-quicklook", isDirectory: true)
-        do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            return directory
-        } catch {
-            AppLogger.shared.error("剪贴板预览目录创建失败：\(error.localizedDescription)")
-            return nil
-        }
-    }
-
-    private func quickLookImageData(for item: ClipboardHistoryItem) -> (data: Data, fileExtension: String)? {
-        for storedType in controller.storedTypes(for: item) {
-            let type = storedType.type.lowercased()
-            if type == NSPasteboard.PasteboardType.png.rawValue || type.contains("png") {
-                return (storedType.data, "png")
-            }
-            if type == NSPasteboard.PasteboardType.tiff.rawValue || type.contains("tiff") {
-                return (storedType.data, "tiff")
-            }
-            if type.contains("jpeg") || type.contains("jpg") {
-                return (storedType.data, "jpg")
-            }
-            if type.contains("heic") {
-                return (storedType.data, "heic")
-            }
-        }
-        return nil
-    }
-
-    private func quickLookTitle(for item: ClipboardHistoryItem) -> String {
-        if let fileName = item.metadata.fileNames.first, !fileName.isEmpty {
-            return fileName
-        }
-        return ClipboardHistoryRowView.singleLineText(item.previewText, fallback: "剪贴板预览")
-    }
-
-    private func cleanupQuickLookFile() {
-        guard let quickLookCleanupURL else { return }
-        try? FileManager.default.removeItem(at: quickLookCleanupURL)
-        self.quickLookCleanupURL = nil
-    }
-
-    func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int {
-        quickLookItem == nil ? 0 : 1
-    }
-
-    func previewPanel(_ panel: QLPreviewPanel!, previewItemAt index: Int) -> QLPreviewItem! {
-        quickLookItem
-    }
-
-    func previewPanelWillClose(_ panel: QLPreviewPanel!) {
-        clearQuickLookPreviewState()
-    }
 }
 
-private final class ClipboardQuickLookItem: NSObject, QLPreviewItem {
+final class ClipboardQuickLookItem: NSObject, QLPreviewItem {
     let id: UUID
     let url: URL
     let title: String
@@ -1884,7 +1327,7 @@ private final class AspectFitImageView: NSView {
     }
 }
 
-private final class ClipboardPanel: NSPanel {
+final class ClipboardPanel: NSPanel {
     var onKeyDown: ((NSEvent) -> Bool)?
     var onOrderOut: (() -> Void)?
     override var canBecomeKey: Bool { true }
@@ -1932,528 +1375,6 @@ private final class ClipboardFlippedView: NSView {
             enclosingScrollView.scrollWheel(with: event)
         } else {
             super.scrollWheel(with: event)
-        }
-    }
-}
-
-private final class ClipboardShortcutBadgeView: NSView {
-    var text = "" {
-        didSet {
-            invalidateIntrinsicContentSize()
-            needsDisplay = true
-        }
-    }
-
-    var isSelected = false {
-        didSet { needsDisplay = true }
-    }
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        translatesAutoresizingMaskIntoConstraints = false
-        heightAnchor.constraint(equalToConstant: 18).isActive = true
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("未实现 init(coder:)")
-    }
-
-    override var intrinsicContentSize: NSSize {
-        let width = (text as NSString).size(withAttributes: [.font: font]).width
-        return NSSize(width: max(28, ceil(width + 12)), height: 18)
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        super.draw(dirtyRect)
-        guard !text.isEmpty else { return }
-
-        let attributes: [NSAttributedString.Key: Any] = [
-            .font: font,
-            .foregroundColor: isSelected ? MacAssistantUI.Color.accentText : NSColor.secondaryLabelColor
-        ]
-        let textSize = (text as NSString).size(withAttributes: attributes)
-        let textRect = NSRect(
-            x: floor((bounds.width - textSize.width) / 2),
-            y: floor((bounds.height - textSize.height) / 2),
-            width: ceil(textSize.width),
-            height: ceil(textSize.height)
-        )
-        text.draw(in: textRect, withAttributes: attributes)
-    }
-
-    private let font = NSFont.systemFont(ofSize: 13, weight: .medium)
-}
-
-private final class ClipboardHistoryRowView: NSView {
-    private enum Metrics {
-        static let accessoryColumnWidth: CGFloat = 52
-        static let shortcutBadgeWidth: CGFloat = 38
-    }
-
-    private var item: ClipboardHistoryItem
-    private let onSelect: (ClipboardHistoryItem) -> Void
-    private let onPaste: (ClipboardHistoryItem, ClipboardPasteMode) -> Void
-    private let onCopy: (ClipboardHistoryItem) -> Void
-    private let onToggleFavorite: (ClipboardHistoryItem) -> Void
-    private let onDelete: (ClipboardHistoryItem) -> Void
-    private let thumbnailURL: (ClipboardHistoryItem) -> URL?
-    private let requestThumbnail: (ClipboardHistoryItem, @escaping (UUID, URL?) -> Void) -> Void
-    private var isRowSelected: Bool
-    private weak var iconView: NSImageView?
-    private weak var titleLabel: NSTextField?
-    private weak var detailLabel: NSTextField?
-    private weak var favoriteIcon: NSImageView?
-    private weak var shortcutBadge: ClipboardShortcutBadgeView?
-    private weak var thumbnailImageView: NSImageView?
-
-    init(
-        item: ClipboardHistoryItem,
-        selected: Bool,
-        onSelect: @escaping (ClipboardHistoryItem) -> Void,
-        onPaste: @escaping (ClipboardHistoryItem, ClipboardPasteMode) -> Void,
-        onCopy: @escaping (ClipboardHistoryItem) -> Void,
-        onToggleFavorite: @escaping (ClipboardHistoryItem) -> Void,
-        onDelete: @escaping (ClipboardHistoryItem) -> Void,
-        thumbnailURL: @escaping (ClipboardHistoryItem) -> URL?,
-        requestThumbnail: @escaping (ClipboardHistoryItem, @escaping (UUID, URL?) -> Void) -> Void
-    ) {
-        self.item = item
-        self.onSelect = onSelect
-        self.onPaste = onPaste
-        self.onCopy = onCopy
-        self.onToggleFavorite = onToggleFavorite
-        self.onDelete = onDelete
-        self.thumbnailURL = thumbnailURL
-        self.requestThumbnail = requestThumbnail
-        self.isRowSelected = selected
-        super.init(frame: .zero)
-        build()
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("未实现 init(coder:)")
-    }
-
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
-        true
-    }
-
-    var itemID: UUID {
-        item.id
-    }
-
-    var currentItem: ClipboardHistoryItem {
-        item
-    }
-
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        guard super.hitTest(point) != nil else { return nil }
-        return self
-    }
-
-    override func mouseDown(with event: NSEvent) {
-        pendingPasteID = nil
-        if event.modifierFlags.contains(.control) {
-            rightMouseDown(with: event)
-            return
-        }
-        guard event.clickCount == 1 else { return }
-        pendingPasteID = item.id
-        if let iconView { MacMotion.pulse(iconView, scale: 0.90) }
-        onSelect(item)
-    }
-
-    private var isHovered = false
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        trackingAreas.forEach { removeTrackingArea($0) }
-        addTrackingArea(NSTrackingArea(rect: .zero, options: [.inVisibleRect, .mouseEnteredAndExited, .activeAlways], owner: self))
-    }
-    override func mouseEntered(with event: NSEvent) { isHovered = true; updateSelectionAppearance() }
-    override func mouseExited(with event: NSEvent) { isHovered = false; updateSelectionAppearance() }
-
-    private var pendingPasteID: UUID?
-
-    override func mouseUp(with event: NSEvent) {
-        defer { pendingPasteID = nil }
-        guard pendingPasteID == item.id, bounds.contains(convert(event.locationInWindow, from: nil)) else { return }
-        onPaste(item, .formatted)
-    }
-
-    override func accessibilityPerformPress() -> Bool {
-        onSelect(item)
-        onPaste(item, .formatted)
-        return true
-    }
-
-    override func rightMouseDown(with event: NSEvent) {
-        showContextMenu(at: convert(event.locationInWindow, from: nil))
-    }
-
-    func showContextMenu(at point: NSPoint? = nil) {
-        onSelect(item)
-        let menu = NSMenu()
-
-        let favoriteTitle = item.isFavorite ? "取消收藏" : "收藏"
-        let favoriteItem = NSMenuItem(title: favoriteTitle, action: #selector(toggleFavorite), keyEquivalent: "")
-        favoriteItem.target = self
-        menu.addItem(favoriteItem)
-
-        menu.addItem(.separator())
-
-        let pasteItem = NSMenuItem(title: "粘贴", action: #selector(pasteFormatted), keyEquivalent: "")
-        pasteItem.target = self
-        menu.addItem(pasteItem)
-        menu.addAction("复制") { [weak self] in guard let self else { return }; self.onCopy(self.item) }
-
-        let plainTextItem = NSMenuItem(title: "以纯文本粘贴", action: #selector(pastePlainText), keyEquivalent: "")
-        plainTextItem.target = self
-        plainTextItem.isEnabled = !item.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        menu.addItem(plainTextItem)
-
-        menu.addItem(.separator())
-
-        let deleteItem = NSMenuItem(title: "删除", action: #selector(deleteItem), keyEquivalent: "")
-        deleteItem.target = self
-        menu.addItem(deleteItem)
-
-        menu.popUp(positioning: nil, at: point ?? NSPoint(x: bounds.midX, y: bounds.midY), in: self)
-    }
-
-    func setSelected(_ selected: Bool) {
-        guard isRowSelected != selected else { return }
-        isRowSelected = selected
-        updateSelectionAppearance()
-    }
-
-    func update(item: ClipboardHistoryItem, selected: Bool) {
-        if item.isFavorite && !self.item.isFavorite, let favoriteIcon {
-            favoriteIcon.isHidden = false
-            MacMotion.pulse(favoriteIcon, scale: 1.23)
-        }
-        self.item = item
-        isRowSelected = selected
-        toolTip = tooltipText()
-        iconView?.image = appIcon()
-        titleLabel?.stringValue = Self.singleLineText(item.previewText, fallback: "")
-        detailLabel?.stringValue = Self.singleLineText(detailText(), fallback: item.sourceApplicationName)
-        setAccessibilityLabel(item.previewText + "，" + detailText())
-        favoriteIcon?.image = item.isFavorite ? MacAssistantUI.symbol("star.fill", pointSize: 11, weight: .semibold) : nil
-        favoriteIcon?.isHidden = !item.isFavorite
-        loadPreviewThumbnailIfNeeded()
-        updateSelectionAppearance()
-    }
-
-    func setShortcutText(_ text: String?) {
-        let nextText = text ?? ""
-        if shortcutBadge?.text != nextText {
-            shortcutBadge?.text = nextText
-        }
-        let shouldHide = text == nil
-        if shortcutBadge?.isHidden != shouldHide {
-            shortcutBadge?.isHidden = shouldHide
-        }
-    }
-
-    private func build() {
-        translatesAutoresizingMaskIntoConstraints = false
-        heightAnchor.constraint(equalToConstant: 64).isActive = true
-        setAccessibilityElement(true)
-        setAccessibilityRole(.button)
-        wantsLayer = true
-        layer?.cornerRadius = 14
-        layer?.cornerCurve = .continuous
-        toolTip = tooltipText()
-
-        let iconView = NSImageView(image: appIcon())
-        iconView.imageScaling = .scaleProportionallyUpOrDown
-        iconView.imageAlignment = .alignCenter
-        if hasImagePreview() {
-            thumbnailImageView = iconView
-            iconView.wantsLayer = true
-            iconView.layer?.masksToBounds = true
-            loadPreviewThumbnailIfNeeded()
-        }
-        iconView.translatesAutoresizingMaskIntoConstraints = false
-        iconView.wantsLayer = true
-        iconView.layer?.cornerRadius = 8
-        iconView.layer?.cornerCurve = .continuous
-        iconView.widthAnchor.constraint(equalToConstant: 32).isActive = true
-        iconView.heightAnchor.constraint(equalToConstant: 32).isActive = true
-        addSubview(iconView)
-        self.iconView = iconView
-
-        let previewView = makePreviewView()
-        previewView.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(previewView)
-
-        let accessoryStack = NSStackView()
-        accessoryStack.orientation = .horizontal
-        accessoryStack.alignment = .centerY
-        accessoryStack.spacing = 5
-        accessoryStack.translatesAutoresizingMaskIntoConstraints = false
-        accessoryStack.setContentCompressionResistancePriority(.required, for: .horizontal)
-        accessoryStack.setContentHuggingPriority(.required, for: .horizontal)
-        addSubview(accessoryStack)
-
-        let favoriteIcon = NSImageView()
-        favoriteIcon.image = item.isFavorite ? MacAssistantUI.symbol("star.fill", pointSize: 10, weight: .semibold) : nil
-        favoriteIcon.isHidden = !item.isFavorite
-        favoriteIcon.translatesAutoresizingMaskIntoConstraints = false
-        favoriteIcon.widthAnchor.constraint(equalToConstant: 12).isActive = true
-        favoriteIcon.heightAnchor.constraint(equalToConstant: 12).isActive = true
-        accessoryStack.addArrangedSubview(favoriteIcon)
-        self.favoriteIcon = favoriteIcon
-
-        let shortcut = ClipboardShortcutBadgeView()
-        shortcut.isHidden = true
-        shortcut.widthAnchor.constraint(equalToConstant: Metrics.shortcutBadgeWidth).isActive = true
-        accessoryStack.addArrangedSubview(shortcut)
-        self.shortcutBadge = shortcut
-
-        NSLayoutConstraint.activate([
-            iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
-            iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
-
-            previewView.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 12),
-            previewView.trailingAnchor.constraint(equalTo: accessoryStack.leadingAnchor, constant: -10),
-            previewView.centerYAnchor.constraint(equalTo: centerYAnchor),
-
-            accessoryStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
-            accessoryStack.centerYAnchor.constraint(equalTo: centerYAnchor),
-            accessoryStack.widthAnchor.constraint(equalToConstant: Metrics.accessoryColumnWidth)
-        ])
-        updateSelectionAppearance()
-    }
-
-    private func makePreviewView() -> NSView {
-        let textStack = NSStackView()
-        textStack.orientation = .vertical
-        textStack.alignment = .leading
-        textStack.spacing = 2
-        textStack.translatesAutoresizingMaskIntoConstraints = false
-
-        let title = NSTextField(labelWithString: Self.singleLineText(item.previewText, fallback: ""))
-        title.font = .systemFont(ofSize: 15, weight: .medium)
-        configureSingleLineLabel(title, truncation: .byTruncatingTail)
-        textStack.addArrangedSubview(title)
-        titleLabel = title
-
-        let detail = NSTextField(labelWithString: Self.singleLineText(detailText(), fallback: item.sourceApplicationName))
-        detail.font = .systemFont(ofSize: 12, weight: .regular)
-        configureSingleLineLabel(detail, truncation: .byTruncatingMiddle)
-        textStack.addArrangedSubview(detail)
-        detailLabel = detail
-
-        return textStack
-    }
-
-    private func configureSingleLineLabel(_ label: NSTextField, truncation: NSLineBreakMode) {
-        label.isSelectable = false
-        label.lineBreakMode = truncation
-        label.maximumNumberOfLines = 1
-        label.cell?.wraps = false
-        label.cell?.isScrollable = true
-        label.cell?.usesSingleLineMode = true
-        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-    }
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        updateSelectionAppearance()
-    }
-
-    private func updateSelectionAppearance() {
-        let selected = isRowSelected
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            let background: NSColor = selected ? MacAssistantUI.Color.sidebarSelected :
-                isHovered ? NSColor.labelColor.withAlphaComponent(0.055) : .clear
-            MacMotion.highlight(layer, color: background.cgColor, animated: MacMotion.enabled(in: self))
-            iconView?.layer?.backgroundColor = NSColor.clear.cgColor
-        }
-        titleLabel?.textColor = .labelColor
-        detailLabel?.textColor = .secondaryLabelColor
-        favoriteIcon?.contentTintColor = MacAssistantUI.Color.amber
-        shortcutBadge?.isSelected = selected
-    }
-
-    private func appIcon() -> NSImage {
-        let cacheKey = item.sourceBundleIdentifier.isEmpty
-            ? "name:\(item.sourceApplicationName)"
-            : "bundle:\(item.sourceBundleIdentifier)"
-        if let cached = Self.appIconCache[cacheKey] {
-            return cached
-        }
-
-        let image: NSImage
-        if !item.sourceBundleIdentifier.isEmpty,
-           let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: item.sourceBundleIdentifier) {
-            image = NSWorkspace.shared.icon(forFile: url.path)
-        } else {
-            image = NSImage(systemSymbolName: "doc.on.clipboard", accessibilityDescription: item.sourceApplicationName) ?? NSImage()
-        }
-        Self.appIconCache[cacheKey] = image
-        return image
-    }
-
-    private func hasImagePreview() -> Bool {
-        item.metadata.contentType == "图片"
-            || item.metadata.imagePixelWidth != nil
-            || item.metadata.pasteboardTypes.contains { type in
-                let lower = type.lowercased()
-                return lower.contains("image")
-                    || lower.contains("png")
-                    || lower.contains("tiff")
-                    || lower.contains("jpeg")
-                    || lower.contains("jpg")
-                    || lower.contains("heic")
-            }
-    }
-
-    private func loadPreviewThumbnailIfNeeded() {
-        guard let imageView = thumbnailImageView else { return }
-        guard hasImagePreview() else {
-            imageView.image = nil
-            return
-        }
-        if let cached = Self.thumbnailCache[item.id] {
-            imageView.image = cached
-            return
-        }
-
-        if let url = thumbnailURL(item),
-           let image = NSImage(contentsOf: url) {
-            Self.cacheThumbnail(image, for: item.id)
-            imageView.image = image
-            return
-        }
-
-        imageView.image = Self.thumbnailPlaceholderImage
-        imageView.contentTintColor = .tertiaryLabelColor
-        Self.requestThumbnail(id: item.id, item: item, loader: requestThumbnail) { [weak self] id, image in
-            guard let self,
-                  self.item.id == id,
-                  let image else {
-                return
-            }
-            self.thumbnailImageView?.image = image
-        }
-    }
-
-    @objc private func deleteItem() {
-        onDelete(item)
-    }
-
-    @objc private func toggleFavorite() {
-        onToggleFavorite(item)
-    }
-
-    @objc private func pasteFormatted() {
-        onPaste(item, .formatted)
-    }
-
-    @objc private func pastePlainText() {
-        onPaste(item, .plainText)
-    }
-
-    private func detailText() -> String {
-        [item.sourceApplicationName, Self.displayDateText(for: item.createdAt)]
-            .filter { !$0.isEmpty }.joined(separator: " · ")
-    }
-
-    private func tooltipText() -> String {
-        var lines = [item.previewText, detailText(), item.metadata.detailText]
-        if !item.metadata.sourcePaths.isEmpty {
-            lines.append(contentsOf: item.metadata.sourcePaths.prefix(4))
-        }
-        if !item.metadata.pasteboardTypes.isEmpty {
-            lines.append("类型：" + item.metadata.pasteboardTypes.prefix(4).joined(separator: ", "))
-        }
-        return lines.filter { !$0.isEmpty }.joined(separator: "\n")
-    }
-
-    static func singleLineText(_ text: String, fallback: String) -> String {
-        let collapsed = text
-            .components(separatedBy: .whitespacesAndNewlines)
-            .filter { !$0.isEmpty }
-            .joined(separator: " ")
-        return collapsed.isEmpty ? fallback : collapsed
-    }
-
-    private static func displayDateText(for date: Date, now: Date = Date()) -> String {
-        let elapsed = now.timeIntervalSince(date)
-        if elapsed < 60 { return "刚刚" }
-        if elapsed < 3600 { return "\(Int(elapsed / 60)) 分钟前" }
-        let calendar = Calendar.current
-        if calendar.isDate(date, inSameDayAs: now) {
-            return timeFormatter.string(from: date)
-        }
-        if let yesterday = calendar.date(byAdding: .day, value: -1, to: now),
-           calendar.isDate(date, inSameDayAs: yesterday) {
-            return "昨天"
-        }
-        if let dayBeforeYesterday = calendar.date(byAdding: .day, value: -2, to: now),
-           calendar.isDate(date, inSameDayAs: dayBeforeYesterday) {
-            return "前天"
-        }
-        return dateFormatter.string(from: date)
-    }
-
-    private static let timeFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm"
-        return formatter
-    }()
-
-    private static let dateFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "M月d日"
-        return formatter
-    }()
-
-    private static var appIconCache: [String: NSImage] = [:]
-    private static var thumbnailCache: [UUID: NSImage] = [:]
-    private static var thumbnailCacheOrder: [UUID] = []
-    private static var thumbnailRequests = Set<UUID>()
-    private static let thumbnailCacheLimit = 160
-
-    private static let thumbnailPlaceholderImage: NSImage = {
-        NSImage(systemSymbolName: "photo", accessibilityDescription: "图片") ?? NSImage()
-    }()
-
-    private static func requestThumbnail(
-        id: UUID,
-        item: ClipboardHistoryItem,
-        loader: @escaping (ClipboardHistoryItem, @escaping (UUID, URL?) -> Void) -> Void,
-        completion: @escaping (UUID, NSImage?) -> Void
-    ) {
-        if let cached = thumbnailCache[id] {
-            completion(id, cached)
-            return
-        }
-        guard !thumbnailRequests.contains(id) else { return }
-        thumbnailRequests.insert(id)
-
-        loader(item) { resolvedID, url in
-            thumbnailRequests.remove(resolvedID)
-            guard resolvedID == id,
-                  let url,
-                  let image = NSImage(contentsOf: url) else {
-                completion(resolvedID, nil)
-                return
-            }
-            cacheThumbnail(image, for: resolvedID)
-            completion(resolvedID, image)
-        }
-    }
-
-    private static func cacheThumbnail(_ image: NSImage, for id: UUID) {
-        thumbnailCache[id] = image
-        thumbnailCacheOrder.removeAll { $0 == id }
-        thumbnailCacheOrder.append(id)
-        while thumbnailCacheOrder.count > thumbnailCacheLimit {
-            let removed = thumbnailCacheOrder.removeFirst()
-            thumbnailCache[removed] = nil
         }
     }
 }

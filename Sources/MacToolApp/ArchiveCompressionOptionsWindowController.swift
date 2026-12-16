@@ -3,6 +3,9 @@ import MacToolCore
 
 final class ArchiveCompressionOptionsWindowController: NSWindowController, NSWindowDelegate {
     private var finished = false
+    private let preset = MacSelectControl()
+    private let volume = MacSelectControl()
+    private let volumes = [0, 10, 100, 500, 1024, 2048]
     private let createButton = MacTextButton(title: "开始压缩", role: .primary)
     private let urls: [URL]
     private let config: ArchiveConfig
@@ -30,7 +33,7 @@ final class ArchiveCompressionOptionsWindowController: NSWindowController, NSWin
         self.completion = completion
         self.onCancel = onCancel
         let panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 460, height: 402),
+            contentRect: NSRect(x: 0, y: 0, width: 460, height: 500),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
@@ -128,6 +131,13 @@ final class ArchiveCompressionOptionsWindowController: NSWindowController, NSWin
         stack.spacing = 14
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.addArrangedSubview(title)
+        preset.items = ["自定义", "日常分享 · ZIP", "项目源码 · ZIP（排除构建目录）", "长期归档 · 7Z 并校验"]
+        preset.target = self
+        preset.action = #selector(applyPreset)
+        volume.items = ["不分卷"] + volumes.dropFirst().map { "\($0) MB" }
+        for control in [preset, volume] { control.widthAnchor.constraint(equalToConstant: 300).isActive = true }
+        stack.addArrangedSubview(row(title: "方案", control: preset))
+        stack.addArrangedSubview(row(title: "分卷", control: volume))
         stack.addArrangedSubview(row(title: "文件名", control: nameField))
         stack.addArrangedSubview(row(title: "格式", control: formatPopup))
         stack.addArrangedSubview(row(title: "压缩等级", control: compressionLevelControl()))
@@ -192,7 +202,20 @@ final class ArchiveCompressionOptionsWindowController: NSWindowController, NSWin
         return stack
     }
 
+    @objc private func applyPreset() {
+        guard preset.selectedIndex > 0 else { return }
+        let format: ArchiveFormat = preset.selectedIndex == 3 ? .sevenZip : .zip
+        guard availableFormats.contains(format) else { preset.selectedIndex = 0; NSSound.beep(); return }
+        selectFormat(format)
+        compressionLevelSlider.integerValue = format == .zip ? 6 : 9
+        stripMetadataCheckbox.state = .on
+        formatChanged()
+    }
+
     @objc private func formatChanged() {
+        volume.isEnabled = [.zip, .sevenZip].contains(selectedFormat)
+        if !volume.isEnabled { volume.selectedIndex = 0 }
+        if preset.selectedIndex > 0 && selectedFormat != (preset.selectedIndex == 3 ? .sevenZip : .zip) { preset.selectedIndex = 0 }
         MacMotion.replaceContent(hintLabel)
         if passwordField.isEnabled != selectedFormat.supportsCompressionPassword { MacMotion.replaceContent(passwordField) }
         if compressionLevelSlider.isEnabled != selectedFormat.supportsCompressionLevel { MacMotion.replaceContent(compressionLevelSlider) }
@@ -230,7 +253,10 @@ final class ArchiveCompressionOptionsWindowController: NSWindowController, NSWin
             stripMacMetadata: stripMetadataCheckbox.state == .on,
             compressionLevel: compressionLevelSlider.integerValue,
             password: password.isEmpty ? nil : password,
-            wrapInFolder: wrapFolderCheckbox.state == .on
+            wrapInFolder: wrapFolderCheckbox.state == .on,
+            volumeMB: volumes[volume.selectedIndex],
+            sourcePackage: preset.selectedIndex == 2,
+            verifyAfterCreation: preset.selectedIndex == 3
         )
         finished = true
         window?.close()

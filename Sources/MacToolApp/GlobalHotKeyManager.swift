@@ -6,9 +6,9 @@ final class GlobalHotKeyManager {
     private var hotKeyRef: EventHotKeyRef?
     private var eventHandlerRef: EventHandlerRef?
     private var currentHotKeyID = EventHotKeyID(signature: 0x44434C50, id: 1)
-    private let onPressed: () -> Void
+    private let onPressed: @MainActor () -> Void
 
-    init(onPressed: @escaping () -> Void) {
+    init(onPressed: @escaping @MainActor () -> Void) {
         self.onPressed = onPressed
         installHandler()
     }
@@ -64,9 +64,7 @@ final class GlobalHotKeyManager {
                 )
                 let manager = Unmanaged<GlobalHotKeyManager>.fromOpaque(userData).takeUnretainedValue()
                 if hotKeyID.signature == manager.currentHotKeyID.signature && hotKeyID.id == manager.currentHotKeyID.id {
-                    DispatchQueue.main.async {
-                        manager.onPressed()
-                    }
+                    DispatchQueue.main.async(execute: manager.onPressed)
                 }
                 return noErr
             },
