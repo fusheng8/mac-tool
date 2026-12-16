@@ -53,6 +53,7 @@ final class ContextMenuProgressWindowController: NSWindowController {
     }
 
     func update(detail: String, fractionCompleted: Double? = nil) {
+        guard !progressIndicator.isHidden, cancelButton.isEnabled else { return }
         detailLabel.stringValue = detail
         if let fractionCompleted {
             progressIndicator.isIndeterminate = false
@@ -99,11 +100,9 @@ final class ContextMenuProgressWindowController: NSWindowController {
     }
 
     private func buildUI() {
-        guard let contentView = window?.contentView else { return }
-        contentView.wantsLayer = true
-        contentView.layer?.backgroundColor = MacAssistantUI.Color.window.cgColor
-        contentView.layer?.cornerRadius = 12
-        contentView.layer?.cornerCurve = .continuous
+        guard let window else { return }
+        let contentView = NSView()
+        MacGlassSurface.installPanel(in: window, content: contentView)
 
         let iconWrap = LayerBackedView(
             backgroundColor: MacAssistantUI.Color.blue.withAlphaComponent(0.12),
@@ -199,6 +198,7 @@ final class ContextMenuProgressWindowController: NSWindowController {
 
     private func showCentered() {
         guard let window else { return }
+        if window.isVisible { return }
         if let screen = NSScreen.main {
             let frame = screen.visibleFrame
             window.setFrameOrigin(NSPoint(

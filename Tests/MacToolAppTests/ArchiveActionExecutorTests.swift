@@ -27,6 +27,80 @@ final class ArchiveActionExecutorTests: XCTestCase {
         XCTAssertFalse(entry.isEncrypted)
     }
 
+    func testSmartExtractPreservesHiddenFilesAndEmptyDirectories() throws {
+        let root = try makeTemporaryDirectory()
+        let source = root.appendingPathComponent("source", isDirectory: true)
+        try FileManager.default.createDirectory(at: source.appendingPathComponent("empty"), withIntermediateDirectories: true)
+        try Data("readme".utf8).write(to: source.appendingPathComponent("README"))
+        try Data("fixture".utf8).write(to: source.appendingPathComponent(".env"))
+        let zip = root.appendingPathComponent("sample.zip")
+        try runTool(name: "zip", arguments: ["-q", zip.path, "README", ".env", "empty/"], currentDirectory: source)
+        try ArchiveActionExecutor().smartExtract(urls: [zip])
+        let output = root.appendingPathComponent("sample")
+        XCTAssertEqual(try String(contentsOf: output.appendingPathComponent(".env"), encoding: .utf8), "fixture")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: output.appendingPathComponent("empty").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: output.appendingPathComponent("README").path))
+    }
+
+    func testSmartExtractKeepsEmptySiblingOfSingleFile() throws {
+        let root = try makeTemporaryDirectory()
+        let source = root.appendingPathComponent("source", isDirectory: true)
+        try FileManager.default.createDirectory(at: source.appendingPathComponent("empty"), withIntermediateDirectories: true)
+        try Data("sample".utf8).write(to: source.appendingPathComponent("README"))
+        let zip = root.appendingPathComponent("sample.zip")
+        try runTool(name: "zip", arguments: ["-q", zip.path, "README", "empty/"], currentDirectory: source)
+        try ArchiveActionExecutor().smartExtract(urls: [zip])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent("sample/empty").path))
+    }
+
+    func testAlreadyCancelledCommandDoesNotLaunch() throws {
+        let token = ArchiveCancellationToken()
+        token.cancel()
+        let target = try makeTemporaryDirectory().appendingPathComponent("marker")
+        XCTAssertThrowsError(try ArchiveCommandRunner().run(executableURL: URL(fileURLWithPath: "/usr/bin/touch"),
+                                                           arguments: [target.path], cancellation: token))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: target.path))
+    }
+
+    func testCompressionStripsMetadataWithoutExpandingLiteralNames() throws {
+        let root = try makeTemporaryDirectory()
+        for name in ["normal", "dir?", "dir1"] {
+            let dir = root.appendingPathComponent(name)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            for file in ["._notes", ".DS_Store", ".env", "notes"] {
+                try Data("data".utf8).write(to: dir.appendingPathComponent(file))
+            }
+        }
+        for name in ["normal", "dir?"] {
+            let archive = root.appendingPathComponent(name == "normal" ? "one.zip" : "two.zip")
+            let engine = ArchiveEngine()
+            try engine.create(ArchiveCreationRequest(sourceParent: root, sourceNames: [name], destinationURL: archive,
+                format: .zip, compressionLevel: 6, password: nil, stripMacMetadata: true))
+            let files = try engine.list(archive, password: nil).filter { !$0.isDirectory }.map(\.path)
+            XCTAssertEqual(Set(files), [name + "/.env", name + "/notes"])
+        }
+    }
+
+    func testPartialExtractionUsesLiteralFilenamesAndReleasesPreview() throws {
+        let root = try makeTemporaryDirectory()
+        let wildcard = root.appendingPathComponent("note?.txt")
+        let sibling = root.appendingPathComponent("note1.txt")
+        try Data("one".utf8).write(to: wildcard)
+        try Data("two".utf8).write(to: sibling)
+        let archive = root.appendingPathComponent("notes.zip")
+        try runTool(name: "zip", arguments: ["-q", archive.path, "note?.txt", "note1.txt"], currentDirectory: root)
+        let service = try ArchiveBrowserService(archiveURL: archive)
+        let entry = try XCTUnwrap(service.listEntries().entries.first { $0.path == "note?.txt" })
+        let tempURL = try service.withPreviewFile(entry: entry, password: nil) { url in
+            XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "one")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: url.deletingLastPathComponent().appendingPathComponent("note1.txt").path))
+            return url
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tempURL.path))
+        try ArchiveEngine().delete(paths: [entry.rawPath ?? entry.path], from: archive, password: nil)
+        XCTAssertEqual(try service.listEntries().entries.map(\.path), ["note1.txt"])
+    }
+
     func testSmartExtractZipWithoutDirectoryEntries() throws {
         let root = try makeTemporaryDirectory()
         let sourceRoot = root.appendingPathComponent("source", isDirectory: true)

@@ -85,6 +85,7 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
     private let manager = PortManager()
     private var usages: [PortUsage] = []
     private var filteredUsages: [PortUsage] = []
+    private let placeholder = MacLoadingPlaceholderView(title: "", detail: "")
     private var isLoading = false
     private var favoritePorts: Set<Int> = []
     private var protocolFilter: ProtocolFilter = .all
@@ -101,7 +102,6 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
     private let tableView = NSTableView()
     private let scrollView = NSScrollView()
     private let tableHeaderView = PortTableHeaderView()
-    private var hasLoaded = false
     private static let favoritePortsKey = "PortManagementView.favoritePorts"
 
     override func layout() {
@@ -124,10 +124,17 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
         NotificationCenter.default.removeObserver(self)
     }
 
-    func refreshIfNeeded() {
-        guard !hasLoaded else { return }
-        hasLoaded = true
-        refresh()
+    func find(port: Int) {
+        protocolSelect.selectedIndex = 0
+        scopeSelect.selectedIndex = 0
+        protocolFilter = .all
+        scopeFilter = .all
+        searchField.text = ":\(port)"
+        focusSearch()
+    }
+
+    func focusSearch() {
+        if searchField.isEnabled { searchField.focusForEditing(selectAll: true) }
     }
 
     private func buildUI() {
@@ -145,77 +152,53 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
             root.bottomAnchor.constraint(equalTo: bottomAnchor)
         ])
 
-        let headerView = header()
         let filterView = filterToolbar()
         let tableViewContainer = tableContainer()
-        root.addArrangedSubview(headerView)
         root.addArrangedSubview(filterView)
         root.addArrangedSubview(tableViewContainer)
 
         NSLayoutConstraint.activate([
-            headerView.widthAnchor.constraint(equalTo: root.widthAnchor),
             filterView.widthAnchor.constraint(equalTo: root.widthAnchor),
             tableViewContainer.widthAnchor.constraint(equalTo: root.widthAnchor)
         ])
     }
 
-    private func header() -> NSView {
-        let header = NSView()
-        header.translatesAutoresizingMaskIntoConstraints = false
-        header.heightAnchor.constraint(equalToConstant: 40).isActive = true
-
-        let title = MacAssistantUI.title("监听端口", size: 20, weight: .bold)
+    private(set) lazy var pageActions: NSView = {
+        statusLabel.lineBreakMode = .byTruncatingTail
+        statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         statusLabel.font = .systemFont(ofSize: 12)
         statusLabel.textColor = .secondaryLabelColor
         statusLabel.alignment = .left
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        let titleStack = NSStackView(views: [title, statusLabel])
-        titleStack.orientation = .horizontal
-        titleStack.alignment = .firstBaseline
-        titleStack.spacing = 10
-        titleStack.translatesAutoresizingMaskIntoConstraints = false
-
-        searchField.placeholder = "搜索端口、应用、PID 或路径"
+        searchField.placeholder = "端口、应用、PID 或路径"
+        searchField.toolTip = "输入 :8080 精确查找端口。双击结果查看进程详情。"
+        searchField.onKeyCommand = { [weak self] event in
+            guard let self, [36,76].contains(event.keyCode), !self.isLoading, self.filteredUsages.count == 1 else { return false }
+            self.showDetails(for: self.filteredUsages[0])
+            return true
+        }
         searchField.onChange = { [weak self] _ in
             self?.applyFilter()
         }
-        searchField.widthAnchor.constraint(equalToConstant: 314).isActive = true
+        searchField.widthAnchor.constraint(equalToConstant: 264).isActive = true
 
         refreshButton.target = self
         refreshButton.action = #selector(refreshAction)
         refreshButton.toolTip = "刷新端口"
-        refreshButton.tintColor = MacAssistantUI.Color.blue
-
-        header.addSubview(titleStack)
-        header.addSubview(searchField)
-        header.addSubview(refreshButton)
-
-        NSLayoutConstraint.activate([
-            titleStack.leadingAnchor.constraint(equalTo: header.leadingAnchor),
-            titleStack.centerYAnchor.constraint(equalTo: header.centerYAnchor),
-            titleStack.trailingAnchor.constraint(lessThanOrEqualTo: searchField.leadingAnchor, constant: -16),
-
-            refreshButton.trailingAnchor.constraint(equalTo: header.trailingAnchor),
-            refreshButton.centerYAnchor.constraint(equalTo: header.centerYAnchor),
-
-            searchField.trailingAnchor.constraint(equalTo: refreshButton.leadingAnchor, constant: -8),
-            searchField.leadingAnchor.constraint(greaterThanOrEqualTo: header.leadingAnchor),
-            searchField.centerYAnchor.constraint(equalTo: header.centerYAnchor)
-        ])
-        return header
-    }
+        refreshButton.style = .subtle
+        refreshButton.tintColor = .labelColor
+        searchField.setAccessibilityLabel(searchField.placeholder)
+        statusLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 184).isActive = true
+        let actions = NSStackView(views: [statusLabel, searchField, MacGlassSurface(refreshButton, placement: .action)])
+        actions.spacing = 10
+        actions.alignment = .centerY
+        return actions
+    }()
 
     private func filterToolbar() -> NSView {
-        let toolbar = NSView()
-        toolbar.translatesAutoresizingMaskIntoConstraints = false
-        toolbar.wantsLayer = true
-        toolbar.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.48).cgColor
-        toolbar.layer?.cornerRadius = 9
-        toolbar.layer?.cornerCurve = .continuous
-        toolbar.layer?.borderColor = MacAssistantUI.Color.hairline.withAlphaComponent(0.85).cgColor
-        toolbar.layer?.borderWidth = 1
-        toolbar.heightAnchor.constraint(equalToConstant: 46).isActive = true
+        let toolbar = LayerBackedView()
+        toolbar.heightAnchor.constraint(equalToConstant: 34).isActive = true
 
         configureSelect(protocolSelect, titles: ProtocolFilter.allCases.map(\.title), action: #selector(protocolFilterChanged))
         configureSelect(scopeSelect, titles: ScopeFilter.allCases.map(\.title), action: #selector(scopeFilterChanged))
@@ -223,6 +206,10 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
 
         let filterLabel = smallLabel("筛选")
 
+        let help = MacAssistantUI.caption("双击查看进程详情", size: 11)
+        toolbar.addSubview(help)
+        help.trailingAnchor.constraint(equalTo: toolbar.trailingAnchor, constant: -16).isActive = true
+        help.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor).isActive = true
         let filterStack = NSStackView(views: [
             filterLabel,
             protocolSelect,
@@ -238,7 +225,7 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
         toolbar.addSubview(filterStack)
 
         NSLayoutConstraint.activate([
-            filterStack.leadingAnchor.constraint(equalTo: toolbar.leadingAnchor, constant: 12),
+            filterStack.leadingAnchor.constraint(equalTo: toolbar.leadingAnchor, constant: 2),
             filterStack.trailingAnchor.constraint(lessThanOrEqualTo: toolbar.trailingAnchor, constant: -12),
             filterStack.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
 
@@ -279,11 +266,10 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
     private func tableContainer() -> NSView {
         let container = LayerBackedView(
             backgroundColor: MacAssistantUI.Color.card,
-            cornerRadius: 8,
+            cornerRadius: 14,
             borderColor: MacAssistantUI.Color.hairline,
             borderWidth: 1
         )
-        container.heightAnchor.constraint(equalToConstant: 420).isActive = true
         tableHeaderView.translatesAutoresizingMaskIntoConstraints = false
         tableHeaderView.onColumnClick = { [weak self] identifier in
             self?.sortByHeader(identifier: identifier)
@@ -316,9 +302,8 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
 
         scrollView.documentView = tableView
         scrollView.hasVerticalScroller = true
-        scrollView.hasHorizontalScroller = true
-        scrollView.autohidesScrollers = false
-        scrollView.scrollerStyle = .legacy
+        scrollView.hasHorizontalScroller = false
+        scrollView.autohidesScrollers = true
         scrollView.drawsBackground = false
         scrollView.translatesAutoresizingMaskIntoConstraints = false
         scrollView.contentView.postsBoundsChangedNotifications = true
@@ -329,8 +314,14 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
             object: scrollView.contentView
         )
         container.addSubview(scrollView)
+        placeholder.isHidden = true
+        container.addSubview(placeholder)
 
         NSLayoutConstraint.activate([
+            placeholder.leadingAnchor.constraint(equalTo: scrollView.leadingAnchor),
+            placeholder.trailingAnchor.constraint(equalTo: scrollView.trailingAnchor),
+            placeholder.topAnchor.constraint(equalTo: scrollView.topAnchor),
+            placeholder.bottomAnchor.constraint(equalTo: scrollView.bottomAnchor),
             tableHeaderView.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 12),
             tableHeaderView.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -12),
             tableHeaderView.topAnchor.constraint(equalTo: container.topAnchor, constant: 10),
@@ -356,16 +347,19 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
         tableView.addTableColumn(column)
     }
 
-    private func refresh() {
+    func refresh() {
         guard !isLoading else { return }
         isLoading = true
         refreshButton.isEnabled = false
-        statusLabel.stringValue = "正在刷新..."
+        statusLabel.stringValue = "正在刷新…"
+        if filteredUsages.isEmpty {
+            placeholder.showMessage(title: "正在读取监听端口", detail: "可先输入端口号或应用名称", loading: true)
+        }
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
             let result = Result { try self.manager.listListeningPorts() }
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [self] in
                 self.isLoading = false
                 self.refreshButton.spinOnce { [weak self] in
                     self?.refreshButton.isEnabled = true
@@ -380,6 +374,7 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
                     self.filteredUsages = []
                     self.tableView.reloadData()
                     self.statusLabel.stringValue = "查询失败"
+                    self.placeholder.showMessage(title: "无法读取端口", detail: "点击右上角的刷新按钮重试", loading: false)
                     self.showAlert(title: "端口查询失败", message: error.localizedDescription)
                 }
             }
@@ -388,10 +383,12 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
 
     private func applyFilter() {
         let query = searchField.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let exact = query.hasPrefix(":") ? ControlCenterRoute.portNumber(query) : nil
         filteredUsages = usages
             .filter { protocolFilter.includes($0) }
             .filter { scopeFilter.includes($0) }
             .filter { usage in
+                if let exact { return usage.port == exact }
                 guard !query.isEmpty else { return true }
                 return [
                     "\(usage.port)",
@@ -409,8 +406,16 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
         sortFilteredUsages()
         updateColumnWidths()
         tableView.reloadData()
+        if !filteredUsages.isEmpty { tableView.scrollRowToVisible(0) }
+        if isLoading { return }
+        placeholder.stopAnimating()
+        placeholder.isHidden = !filteredUsages.isEmpty
+        if filteredUsages.isEmpty {
+            placeholder.showMessage(title: usages.isEmpty ? "未发现监听端口" : "没有匹配的端口",
+                                    detail: usages.isEmpty ? "启动服务后点击刷新" : "试试其他关键词，或放宽协议和地址筛选", loading: false)
+        }
         statusLabel.stringValue = filteredUsages.isEmpty
-            ? "未发现监听端口"
+            ? "0 个监听端口"
             : "\(filteredUsages.count)/\(usages.count) 个监听端口"
     }
 
@@ -465,16 +470,17 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
 
     private func updateColumnWidths() {
         let contentWidth = scrollView.contentSize.width > 0 ? scrollView.contentSize.width : bounds.width - 16
-        let availableWidth = max(1060, floor(contentWidth))
-        let favoriteWidth: CGFloat = 46
-        let portWidth: CGFloat = 92
-        let protoWidth: CGFloat = 80
-        let pidWidth: CGFloat = 82
-        let fixedWidth = favoriteWidth + portWidth + protoWidth + pidWidth
-        let appWidth = min(220, max(160, floor(availableWidth * 0.18)))
-        let endpointWidth = min(300, max(230, floor(availableWidth * 0.25)))
-        let pathWidth = max(360, availableWidth - fixedWidth - appWidth - endpointWidth)
-        let tableWidth = fixedWidth + appWidth + endpointWidth + pathWidth
+        guard contentWidth >= 500 else { return }
+        let tableWidth = floor(contentWidth)
+        let favoriteWidth: CGFloat = 54
+        let portWidth: CGFloat = 72
+        let protoWidth: CGFloat = 72
+        let pidWidth: CGFloat = 76
+        let flexible = tableWidth - favoriteWidth - portWidth - protoWidth - pidWidth
+        let showPath = tableWidth >= 750
+        let appWidth = floor(flexible * (showPath ? 0.30 : 0.44))
+        let endpointWidth = showPath ? floor(flexible * 0.34) : flexible - appWidth
+        let pathWidth = flexible - appWidth - endpointWidth
         let widths: [NSUserInterfaceItemIdentifier: CGFloat] = [
             ColumnID.favorite: favoriteWidth,
             ColumnID.port: portWidth,
@@ -487,9 +493,11 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
 
         for column in tableView.tableColumns {
             guard let width = widths[column.identifier] else { continue }
-            column.width = width
+            let hidden = column.identifier == ColumnID.path && !showPath
+            if column.isHidden != hidden { column.isHidden = hidden }
+            if !hidden && column.width != width { column.width = width }
         }
-        tableHeaderView.columns = tableView.tableColumns.map { column in
+        tableHeaderView.columns = tableView.tableColumns.filter { !$0.isHidden }.map { column in
             PortTableHeaderView.Column(
                 identifier: column.identifier,
                 title: headerTitle(for: column.identifier),
@@ -498,7 +506,7 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
             )
         }
 
-        tableView.setFrameSize(NSSize(width: tableWidth, height: max(tableView.frame.height, scrollView.contentSize.height)))
+        if tableView.frame.width != tableWidth { tableView.setFrameSize(NSSize(width: tableWidth, height: tableView.frame.height)) }
     }
 
     @objc private func tableClipViewBoundsDidChange(_ notification: Notification) {
@@ -539,20 +547,6 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
         return "\(title) \(sortAscending ? "↑" : "↓")"
     }
 
-    private func measuredWidth(title: String, values: [String], minWidth: CGFloat, maxWidth: CGFloat) -> CGFloat {
-        let font = NSFont.systemFont(ofSize: 12, weight: .regular)
-        let titleFont = NSFont.systemFont(ofSize: 12, weight: .semibold)
-        let titleWidth = width(of: title, font: titleFont)
-        let valueWidth = values.reduce(titleWidth) { current, value in
-            max(current, width(of: value, font: font))
-        }
-        return min(maxWidth, max(minWidth, ceil(valueWidth + 44)))
-    }
-
-    private func width(of text: String, font: NSFont) -> CGFloat {
-        (text as NSString).size(withAttributes: [.font: font]).width
-    }
-
     func numberOfRows(in tableView: NSTableView) -> Int {
         filteredUsages.count
     }
@@ -576,7 +570,7 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
             return badgeCell(usage.protocolName, tint: usage.protocolName == "TCP" ? MacAssistantUI.Color.blue : MacAssistantUI.Color.green)
         case ColumnID.app:
             let cell = textCell(usage.displayName, weight: .medium)
-            cell.toolTip = usage.command
+            cell.toolTip = usage.displayPath
             return cell
         case ColumnID.pid:
             return textCell("\(usage.pid)", color: .secondaryLabelColor)
@@ -603,6 +597,7 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
         label.maximumNumberOfLines = 1
         label.translatesAutoresizingMaskIntoConstraints = false
         let cell = centeredCell(label)
+        cell.toolTip = text
         cell.textField = label
         return cell
     }
@@ -776,11 +771,11 @@ private final class PortTableRowView: NSTableRowView {
     override func drawBackground(in dirtyRect: NSRect) {
         let rect = bounds.insetBy(dx: 4, dy: 3)
         let path = NSBezierPath(roundedRect: rect, xRadius: 8, yRadius: 8)
-        (isSelected ? MacAssistantUI.Color.blue.withAlphaComponent(0.10) : NSColor.white.withAlphaComponent(0.58)).setFill()
+        (isSelected ? MacAssistantUI.Color.blue.withAlphaComponent(0.10) : MacAssistantUI.Color.field.withAlphaComponent(0.58)).setFill()
         path.fill()
 
         if !isSelected {
-            MacAssistantUI.Color.hairline.withAlphaComponent(0.62).setStroke()
+            MacAssistantUI.Color.hairline.setStroke()
             path.lineWidth = 1
             path.stroke()
         }
@@ -818,10 +813,10 @@ private final class PortTableHeaderView: NSView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        layer?.backgroundColor = NSColor.white.withAlphaComponent(0.72).cgColor
+        layer?.backgroundColor = NSColor.systemGray.withAlphaComponent(0.08).cgColor
         layer?.cornerRadius = 8
         layer?.cornerCurve = .continuous
-        layer?.borderColor = MacAssistantUI.Color.hairline.withAlphaComponent(0.78).cgColor
+        layer?.borderColor = MacAssistantUI.Color.hairline.cgColor
         layer?.borderWidth = 1
     }
 
@@ -866,7 +861,7 @@ private final class PortTableHeaderView: NSView {
 
             x += column.width
             if index < columns.count - 1 {
-                MacAssistantUI.Color.hairline.withAlphaComponent(0.72).setStroke()
+                MacAssistantUI.Color.hairline.setStroke()
                 let separator = NSBezierPath()
                 separator.move(to: NSPoint(x: x, y: 8))
                 separator.line(to: NSPoint(x: x, y: bounds.height - 8))
@@ -972,12 +967,12 @@ private final class PortFavoriteButton: NSControl {
     }
 }
 
-private enum PortDetailResponse {
+enum PortDetailResponse {
     case close
     case stop(PortStopMethod)
 }
 
-private final class PortDetailWindowController: NSWindowController, NSWindowDelegate {
+final class PortDetailWindowController: NSWindowController, NSWindowDelegate {
     private let usage: PortUsage
     private let manager: PortManager
     private let resourceQueue = DispatchQueue(label: "com.fusheng.mac-tool.port-detail-resource", qos: .utility)
@@ -1035,7 +1030,7 @@ private final class PortDetailWindowController: NSWindowController, NSWindowDele
     private func buildUI() {
         guard let contentView = window?.contentView else { return }
         contentView.wantsLayer = true
-        contentView.layer?.backgroundColor = MacAssistantUI.Color.window.cgColor
+        window?.backgroundColor = MacAssistantUI.Color.window
 
         let root = NSStackView()
         root.orientation = .vertical
@@ -1075,7 +1070,7 @@ private final class PortDetailWindowController: NSWindowController, NSWindowDele
     private func detailCard() -> NSView {
         let card = LayerBackedView(
             backgroundColor: MacAssistantUI.Color.card,
-            cornerRadius: 8,
+            cornerRadius: 14,
             borderColor: MacAssistantUI.Color.hairline,
             borderWidth: 1
         )
@@ -1203,12 +1198,13 @@ private final class PortDetailWindowController: NSWindowController, NSWindowDele
         closeButton.target = self
         closeButton.action = #selector(closePressed)
         closeButton.translatesAutoresizingMaskIntoConstraints = false
-        row.addSubview(closeButton)
+        let closeAction = closeButton.glassAction()
+        row.addSubview(closeAction)
 
         var constraints = [
-            closeButton.trailingAnchor.constraint(equalTo: row.trailingAnchor),
-            closeButton.centerYAnchor.constraint(equalTo: row.centerYAnchor),
-            closeButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 86)
+            closeAction.trailingAnchor.constraint(equalTo: row.trailingAnchor),
+            closeAction.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+            closeAction.widthAnchor.constraint(greaterThanOrEqualToConstant: 86)
         ]
 
         if usage.pid != getpid() {
@@ -1240,7 +1236,7 @@ private final class PortDetailWindowController: NSWindowController, NSWindowDele
             self.stopButton = stopButton
             row.addSubview(stopButton)
             constraints.append(contentsOf: [
-                stopButton.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -10),
+                stopButton.trailingAnchor.constraint(equalTo: closeAction.leadingAnchor, constant: -10),
                 stopButton.centerYAnchor.constraint(equalTo: row.centerYAnchor),
                 stopButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 96),
 

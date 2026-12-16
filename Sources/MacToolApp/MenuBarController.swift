@@ -10,6 +10,8 @@ final class MenuBarController {
     private let recovery: RecoveryManager
     private let statuses: RuntimeStatusStore
     private let clipboard: ClipboardHistoryController
+    private let openArchive: (URL) -> Void
+    private let compress: ([URL]) -> Void
     private let onOpenPortManagement: () -> Void
     private let onCheckForUpdates: () -> Void
     private let onConfigurationChanged: () -> Void
@@ -24,6 +26,8 @@ final class MenuBarController {
         recovery: RecoveryManager,
         statuses: RuntimeStatusStore,
         clipboard: ClipboardHistoryController,
+        openArchive: @escaping (URL) -> Void,
+        compress: @escaping ([URL]) -> Void,
         onOpenPortManagement: @escaping () -> Void = {},
         onCheckForUpdates: @escaping () -> Void = {},
         onConfigurationChanged: @escaping () -> Void = {}
@@ -35,11 +39,19 @@ final class MenuBarController {
         self.recovery = recovery
         self.statuses = statuses
         self.clipboard = clipboard
+        self.openArchive = openArchive
+        self.compress = compress
         self.onOpenPortManagement = onOpenPortManagement
         self.onCheckForUpdates = onCheckForUpdates
         self.onConfigurationChanged = onConfigurationChanged
+        NotificationCenter.default.addObserver(self, selector: #selector(updateSummary),
+            name: .clipboardHistoryDidChange, object: nil)
         configureStatusButton()
         rebuildMenu()
+    }
+
+    @objc private func updateSummary() {
+        statusItem.menu?.items.first?.title = statusSummary()
     }
 
     func rebuildMenu() {
@@ -49,17 +61,22 @@ final class MenuBarController {
         menu.addItem(summary)
         menu.addItem(.separator())
 
-        menu.addItem(actionItem("打开剪贴板历史", #selector(openClipboardHistory), nil))
-        menu.addItem(settingsPageItem("系统概览", .systemOverview))
-        menu.addItem(settingsPageItem("显示器", .displays))
-        menu.addItem(settingsPageItem("剪贴板", .clipboard))
-        menu.addItem(settingsPageItem("压缩/解压", .archive))
-        menu.addItem(settingsPageItem("右键菜单", .contextMenu))
-        menu.addItem(settingsPageItem("端口管理", .portManagement))
-        menu.addItem(settingsPageItem("应用卸载", .appUninstall))
-        menu.addItem(settingsPageItem("设置", .settings))
+        let history = actionItem("打开剪贴板历史", #selector(openClipboardHistory), nil)
+        history.image = MacAssistantUI.symbol("clock.arrow.circlepath")
+        menu.addItem(history)
+        if store.clipboard.enabled && store.backgroundTasksAllowed {
+            let paused = store.clipboard.recordingPaused
+            let pause = actionItem(paused ? "恢复剪贴板记录" : "暂停剪贴板记录", #selector(toggleRecording), nil)
+            pause.image = MacAssistantUI.symbol(paused ? "play.circle" : "pause.circle")
+            menu.addItem(pause)
+        }
         menu.addItem(.separator())
-
+        for route in ControlCenterRoute.allCases {
+            if route == .preferences { menu.addItem(.separator()) }
+            let item = actionItem(route == .overview ? "打开 Mac助手" : route.title, #selector(openSettingsPage(_:)), route)
+            item.image = MacAssistantUI.symbol(route.symbolName)
+            menu.addItem(item)
+        }
         let loginItem = actionItem("开机自启", #selector(toggleLoginItem), nil)
         loginItem.state = loginItems.isEnabled ? .on : .off
         menu.addItem(loginItem)
@@ -116,8 +133,15 @@ final class MenuBarController {
         return item
     }
 
-    private func settingsPageItem(_ title: String, _ page: SettingsWindowController.SettingsPage) -> NSMenuItem {
-        actionItem(title, #selector(openSettingsPage(_:)), page)
+    @objc private func toggleRecording() {
+        do {
+            try store.updateConfig { $0.clipboard.recordingPaused.toggle() }
+            clipboard.updateConfiguration()
+            settingsWindowController?.recordingDidChange()
+            rebuildMenu()
+        } catch {
+            showAlert(title: "无法更新剪贴板记录", message: error.localizedDescription)
+        }
     }
 
     private func quitItem() -> NSMenuItem {
@@ -127,7 +151,7 @@ final class MenuBarController {
     }
 
     @objc private func openSettingsPage(_ sender: NSMenuItem) {
-        let page = sender.representedObject as? SettingsWindowController.SettingsPage ?? .displays
+        let page = sender.representedObject as? ControlCenterRoute ?? .displays
         openSettings(page: page)
     }
 
@@ -136,7 +160,7 @@ final class MenuBarController {
     }
 
     func openSystemOverview() {
-        openSettings(page: .systemOverview)
+        openSettings(page: .overview)
     }
 
     func openDisplaySettings() {
@@ -144,11 +168,11 @@ final class MenuBarController {
     }
 
     func openPortManagement() {
-        openSettings(page: .portManagement)
+        openSettings(page: .ports)
     }
 
     func openApplicationUninstaller() {
-        openSettings(page: .appUninstall)
+        openSettings(page: .uninstall)
     }
 
     func openArchiveSettings() {
@@ -159,8 +183,8 @@ final class MenuBarController {
         clipboard.showHistoryPanel()
     }
 
-    private func openSettings(page: SettingsWindowController.SettingsPage?) {
-        if page == .portManagement {
+    func openSettings(page: ControlCenterRoute) {
+        if page == .ports {
             onOpenPortManagement()
         }
         if settingsWindowController == nil {
@@ -170,7 +194,9 @@ final class MenuBarController {
                 disconnect: disconnect,
                 recovery: recovery,
                 statuses: statuses,
-                clipboardController: clipboard
+                clipboardController: clipboard,
+                openArchive: openArchive,
+                compress: compress
             ) { [weak self] in
                 self?.onCheckForUpdates()
             } onSave: { [weak self] in
@@ -180,11 +206,8 @@ final class MenuBarController {
                 self?.rebuildMenu()
             } onClose: {}
         }
-        if let page {
-            settingsWindowController?.selectPage(page)
-        }
-        let shouldCenterWindow = settingsWindowController?.window?.isVisible != true
-        if shouldCenterWindow {
+        settingsWindowController?.selectPage(page)
+        if settingsWindowController?.window?.isVisible != true && settingsWindowController?.window?.isMiniaturized != true {
             settingsWindowController?.window?.center()
         }
         settingsWindowController?.showWindow(nil)

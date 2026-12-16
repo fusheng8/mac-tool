@@ -21,8 +21,17 @@ final class ClipboardHistoryStore: @unchecked Sendable {
         static let thumbnailMaxPixelSize = 108
     }
 
-    private var databaseQueue: DatabaseQueue?
-    private var crypto: (any ClipboardCryptoProviding)?
+    // Publish a validated key and database together. The UI reads status and
+    // search results while the processing queue retries keychain access.
+    private struct StorageState {
+        var databaseQueue: DatabaseQueue?
+        var crypto: (any ClipboardCryptoProviding)?
+        var error: Error?
+    }
+
+    private let stateLock = NSLock()
+    private var storageState = StorageState()
+    private var snapshot: StorageState { stateLock.withLock { storageState } }
     private let rootDirectory: URL
     private let databaseURL: URL
     private let legacyDatabaseURL: URL?
@@ -34,7 +43,7 @@ final class ClipboardHistoryStore: @unchecked Sendable {
     private let managesKeychain: Bool
     private let jsonEncoder = JSONEncoder()
     private let jsonDecoder = JSONDecoder()
-    private(set) var initializationError: Error?
+    var initializationError: Error? { snapshot.error }
 
     private final class FileMutationJournal {
         var createdBlobDirectories: [URL] = []
@@ -43,8 +52,9 @@ final class ClipboardHistoryStore: @unchecked Sendable {
     }
 
     var encryptionStatus: String {
-        if let initializationError { return "已暂停 · \(initializationError.localizedDescription)" }
-        return crypto?.statusDescription ?? "已暂停"
+        let state = snapshot
+        if let initializationError = state.error { return "已暂停 · \(initializationError.localizedDescription)" }
+        return state.crypto?.statusDescription ?? "已暂停"
     }
 
     init(
@@ -74,25 +84,10 @@ final class ClipboardHistoryStore: @unchecked Sendable {
         jsonEncoder.dateEncodingStrategy = .iso8601
         jsonDecoder.dateDecodingStrategy = .iso8601
 
+        storageState.crypto = cryptoProvider
         do {
-            try createSecureDirectory(rootDirectory)
-            try createSecureDirectory(blobDirectory)
-            try createSecureDirectory(thumbnailDirectory)
-            try createSecureDirectory(thumbnailCacheDirectory)
-            let databaseExisted = fileManager.fileExists(atPath: databaseURL.path)
-            crypto = try cryptoProvider ?? KeychainClipboardCryptoProvider(createIfMissing: !databaseExisted)
-
-            var configuration = Configuration()
-            configuration.prepareDatabase { db in
-                try db.execute(sql: "PRAGMA journal_mode = WAL")
-                try db.execute(sql: "PRAGMA foreign_keys = ON")
-            }
-            let queue = try DatabaseQueue(path: databaseURL.path, configuration: configuration)
-            try Self.migrator.migrate(queue)
-            databaseQueue = queue
-            try secureDatabaseFiles()
+            try retryKeyAccess()
         } catch {
-            initializationError = error
             AppLogger.shared.error("剪贴板加密存储初始化失败，已暂停记录：\(error.localizedDescription)")
         }
     }
@@ -102,45 +97,63 @@ final class ClipboardHistoryStore: @unchecked Sendable {
     }
 
     func retryKeyAccess() throws {
-        let provider = try KeychainClipboardCryptoProvider(createIfMissing: false)
-        crypto = provider
-        initializationError = nil
-    }
-
-    func clearUndecryptableHistory() throws {
-        guard let databaseQueue else {
-            for url in [databaseURL, URL(fileURLWithPath: databaseURL.path + "-wal"), URL(fileURLWithPath: databaseURL.path + "-shm")] {
-                try? fileManager.removeItem(at: url)
-            }
-            try? fileManager.removeItem(at: blobDirectory)
-            try? fileManager.removeItem(at: thumbnailDirectory)
-            if managesKeychain {
-                try KeychainClipboardCryptoProvider.resetKey()
-                crypto = try KeychainClipboardCryptoProvider(createIfMissing: true)
-            }
+        var candidate = snapshot
+        do {
             try createSecureDirectory(rootDirectory)
             try createSecureDirectory(blobDirectory)
             try createSecureDirectory(thumbnailDirectory)
-            var configuration = Configuration()
-            configuration.prepareDatabase { db in
-                try db.execute(sql: "PRAGMA journal_mode = WAL")
-                try db.execute(sql: "PRAGMA foreign_keys = ON")
+            try createSecureDirectory(thumbnailCacheDirectory)
+            if managesKeychain {
+                candidate.crypto = try KeychainClipboardCryptoProvider(createIfMissing: !fileManager.fileExists(atPath: databaseURL.path))
             }
-            let queue = try DatabaseQueue(path: self.databaseURL.path, configuration: configuration)
-            try Self.migrator.migrate(queue)
-            self.databaseQueue = queue
-            initializationError = nil
+            // Initial keychain denial happens before the database is opened.
+            if candidate.databaseQueue == nil {
+                var configuration = Configuration()
+                configuration.prepareDatabase { db in
+                    try db.execute(sql: "PRAGMA journal_mode = WAL")
+                    try db.execute(sql: "PRAGMA foreign_keys = ON")
+                }
+                let queue = try DatabaseQueue(path: databaseURL.path, configuration: configuration)
+                try Self.migrator.migrate(queue)
+                candidate.databaseQueue = queue
+            }
+            try secureDatabaseFiles()
+            // Verify key continuity before retention or deduplication can delete an existing row.
+            if let payload = try candidate.databaseQueue?.read({ db in
+                try Data.fetchOne(db, sql: "SELECT encryptedItem FROM clipboard_items ORDER BY sortKey DESC LIMIT 1")
+            }) {
+                guard let crypto = candidate.crypto else { throw ClipboardCryptoError.keyMissing }
+                _ = try crypto.open(payload)
+            }
+            candidate.error = nil
+            stateLock.withLock { storageState = candidate }
+        } catch {
+            candidate.error = error
+            stateLock.withLock { storageState = candidate }
+            throw error
+        }
+    }
+
+    func clearUndecryptableHistory() throws {
+        guard let databaseQueue = snapshot.databaseQueue else {
+            for url in [databaseURL, URL(fileURLWithPath: databaseURL.path + "-wal"), URL(fileURLWithPath: databaseURL.path + "-shm")] {
+                if fileManager.fileExists(atPath: url.path) { try fileManager.removeItem(at: url) }
+            }
+            for directory in [blobDirectory, thumbnailDirectory, thumbnailCacheDirectory] {
+                if fileManager.fileExists(atPath: directory.path) { try fileManager.removeItem(at: directory) }
+            }
+            if managesKeychain { try KeychainClipboardCryptoProvider.resetKey() }
+            try retryKeyAccess()
             return
         }
         try databaseQueue.write { db in
             try db.execute(sql: "DELETE FROM clipboard_contents")
             try db.execute(sql: "DELETE FROM clipboard_items")
         }
-        try? fileManager.removeItem(at: blobDirectory)
-        try? fileManager.removeItem(at: thumbnailDirectory)
-        try createSecureDirectory(blobDirectory)
-        try createSecureDirectory(thumbnailDirectory)
-        clearThumbnailCache()
+        for directory in [blobDirectory, thumbnailDirectory, thumbnailCacheDirectory] {
+            if fileManager.fileExists(atPath: directory.path) { try fileManager.removeItem(at: directory) }
+        }
+        try retryKeyAccess()
     }
 
     func storageSize() -> Int64 {
@@ -187,10 +200,14 @@ final class ClipboardHistoryStore: @unchecked Sendable {
     }
 
     func search(_ query: String, filter: ClipboardHistorySearchFilter = .empty, limit: Int) throws -> [ClipboardHistoryItem] {
+        Self.matching(try fetchItems(), query: query, filter: filter, limit: limit)
+    }
+
+    static func matching(_ items: [ClipboardHistoryItem], query: String, filter: ClipboardHistorySearchFilter = .empty, limit: Int) -> [ClipboardHistoryItem] {
         let safeLimit = max(0, limit)
         let normalizedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
             .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
-        return try fetchItems().filter { item in
+        return items.lazy.filter { item in
             if filter.favoritesOnly && !item.isFavorite { return false }
             if let key = filter.applicationKey {
                 if key.hasPrefix("app:"), item.sourceBundleIdentifier != String(key.dropFirst(4)) { return false }
@@ -517,12 +534,16 @@ final class ClipboardHistoryStore: @unchecked Sendable {
     }
 
     private func requireCrypto() throws -> any ClipboardCryptoProviding {
-        guard let crypto else { throw initializationError ?? ClipboardCryptoError.keyMissing }
+        let state = snapshot
+        if let error = state.error { throw error }
+        guard let crypto = state.crypto else { throw ClipboardCryptoError.keyMissing }
         return crypto
     }
 
     private func requireDatabase() throws -> DatabaseQueue {
-        guard let databaseQueue else { throw initializationError ?? ClipboardMigrationError.databaseUnavailable }
+        let state = snapshot
+        if let error = state.error { throw error }
+        guard let databaseQueue = state.databaseQueue else { throw ClipboardMigrationError.databaseUnavailable }
         return databaseQueue
     }
 

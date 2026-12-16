@@ -1,7 +1,9 @@
 import AppKit
 import MacToolCore
 
-final class ArchiveCompressionOptionsWindowController: NSWindowController {
+final class ArchiveCompressionOptionsWindowController: NSWindowController, NSWindowDelegate {
+    private var finished = false
+    private let createButton = MacTextButton(title: "开始压缩", role: .primary)
     private let urls: [URL]
     private let config: ArchiveConfig
     private let completion: (ArchiveCompressionOptions) -> Void
@@ -28,7 +30,7 @@ final class ArchiveCompressionOptionsWindowController: NSWindowController {
         self.completion = completion
         self.onCancel = onCancel
         let panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 460, height: 372),
+            contentRect: NSRect(x: 0, y: 0, width: 460, height: 402),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
@@ -36,7 +38,9 @@ final class ArchiveCompressionOptionsWindowController: NSWindowController {
         panel.title = "压缩"
         panel.isReleasedWhenClosed = false
         super.init(window: panel)
+        panel.delegate = self
         buildUI()
+        panel.initialFirstResponder = nameField
     }
 
     required init?(coder: NSCoder) {
@@ -52,7 +56,7 @@ final class ArchiveCompressionOptionsWindowController: NSWindowController {
     private func buildUI() {
         guard let contentView = window?.contentView else { return }
         contentView.wantsLayer = true
-        contentView.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+        window?.backgroundColor = MacAssistantUI.Color.window
 
         let title = NSTextField(labelWithString: "压缩参数")
         title.font = .systemFont(ofSize: 18, weight: .semibold)
@@ -61,8 +65,11 @@ final class ArchiveCompressionOptionsWindowController: NSWindowController {
         nameField.placeholder = "压缩包文件名"
         nameField.showsSearchIcon = false
 
-        availableFormats = ArchiveFormat.allCases.filter { config.supports($0) }
-        if availableFormats.isEmpty { availableFormats = [.zip] }
+        let singleFile = urls.count == 1 && (try? urls[0].resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+        let enabled = config.enabledFormats.isEmpty ? ArchiveConfig.defaultValue : config
+        availableFormats = ArchiveFormat.allCases.filter { enabled.supports($0) && (singleFile || !$0.isSingleFileCompression) }
+        createButton.isEnabled = !availableFormats.isEmpty && !urls.isEmpty
+        formatPopup.isEnabled = createButton.isEnabled
         formatPopup.items = availableFormats.map(\.title)
         selectFormat(.zip)
         formatPopup.target = self
@@ -81,6 +88,16 @@ final class ArchiveCompressionOptionsWindowController: NSWindowController {
         passwordField.placeholder = "可选，仅支持英文、数字和半角符号"
         passwordField.showsSearchIcon = false
         passwordField.isSecure = true
+        for field in [nameField, passwordField] {
+            field.onKeyCommand = { [weak self] event in
+                switch event.keyCode {
+                case 36, 76: self?.confirm()
+                case 53: self?.cancel()
+                default: return false
+                }
+                return true
+            }
+        }
         passwordField.isEnabled = selectedFormat.supportsCompressionPassword
 
         wrapFolderCheckbox.state = urls.count > 1 ? .on : .off
@@ -89,16 +106,15 @@ final class ArchiveCompressionOptionsWindowController: NSWindowController {
         hintLabel.font = .systemFont(ofSize: 12)
         hintLabel.lineBreakMode = .byWordWrapping
         hintLabel.maximumNumberOfLines = 2
-        updateHint()
+        formatChanged()
 
         let cancelButton = MacTextButton(title: "取消")
         cancelButton.target = self
         cancelButton.action = #selector(cancel)
-        let createButton = MacTextButton(title: "开始压缩", role: .primary)
         createButton.target = self
         createButton.action = #selector(confirm)
 
-        let buttonStack = NSStackView(views: [cancelButton, createButton])
+        let buttonStack = NSStackView(views: [cancelButton.glassAction(), createButton.glassAction()])
         buttonStack.orientation = .horizontal
         buttonStack.alignment = .centerY
         buttonStack.spacing = 10
@@ -116,7 +132,8 @@ final class ArchiveCompressionOptionsWindowController: NSWindowController {
         stack.addArrangedSubview(checkboxRow(title: "去除 .DS_Store 和 macOS 元数据", control: stripMetadataCheckbox))
         stack.addArrangedSubview(checkboxRow(title: "包一层文件夹", control: wrapFolderCheckbox))
         stack.addArrangedSubview(hintLabel)
-        stack.addArrangedSubview(buttonStack)
+        let footer = NSStackView(views: [NSView(), buttonStack])
+        stack.addArrangedSubview(footer)
 
         contentView.addSubview(stack)
         NSLayoutConstraint.activate([
@@ -130,7 +147,7 @@ final class ArchiveCompressionOptionsWindowController: NSWindowController {
             compressionLevelLabel.widthAnchor.constraint(equalToConstant: 42),
             passwordField.widthAnchor.constraint(equalToConstant: 300),
             hintLabel.widthAnchor.constraint(equalToConstant: 410),
-            buttonStack.trailingAnchor.constraint(equalTo: stack.trailingAnchor)
+            footer.widthAnchor.constraint(equalTo: stack.widthAnchor)
         ])
     }
 
@@ -192,12 +209,13 @@ final class ArchiveCompressionOptionsWindowController: NSWindowController {
     }
 
     @objc private func confirm() {
+        guard !finished, createButton.isEnabled else { return }
         let name = nameField.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else {
             NSSound.beep()
             return
         }
-        let password = passwordField.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let password = passwordField.text
         let options = ArchiveCompressionOptions(
             archiveName: name,
             format: selectedFormat,
@@ -206,12 +224,16 @@ final class ArchiveCompressionOptionsWindowController: NSWindowController {
             password: password.isEmpty ? nil : password,
             wrapInFolder: wrapFolderCheckbox.state == .on
         )
+        finished = true
         window?.close()
         completion(options)
     }
 
-    @objc private func cancel() {
-        window?.close()
+    @objc private func cancel() { window?.close() }
+
+    func windowWillClose(_ notification: Notification) {
+        guard !finished else { return }
+        finished = true
         onCancel()
     }
 
@@ -224,6 +246,10 @@ final class ArchiveCompressionOptionsWindowController: NSWindowController {
     }
 
     private func updateHint() {
+        guard !availableFormats.isEmpty else {
+            hintLabel.stringValue = "当前格式只支持单个文件。请在压缩设置中启用 ZIP 等多文件格式。"
+            return
+        }
         let count = urls.count
         let passwordHint = selectedFormat.supportsCompressionPassword ? "可设置密码。" : "该格式不支持密码。"
         let levelHint = selectedFormat.supportsCompressionLevel ? "等级 \(compressionLevelSlider.integerValue)。" : "TAR 不使用压缩等级。"

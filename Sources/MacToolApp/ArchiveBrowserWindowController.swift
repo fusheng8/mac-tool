@@ -72,7 +72,6 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
         private let titleLabel = NSTextField(labelWithString: "")
         private var tintColor: NSColor = .controlAccentColor
         private var isPressed = false
-        private var usesSubtleBackground = false
 
         override var isEnabled: Bool {
             didSet { updateAppearance() }
@@ -89,6 +88,7 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
         }
 
         func configure(title: String, image: NSImage, tint: NSColor) {
+            setAccessibilityLabel(title)
             titleLabel.stringValue = title
             titleLabel.isHidden = title.isEmpty
             iconView.image = image
@@ -98,6 +98,7 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
         }
 
         func setTitle(_ title: String) {
+            setAccessibilityLabel(title)
             titleLabel.stringValue = title
             titleLabel.isHidden = title.isEmpty
             toolTip = title.isEmpty ? toolTip : title
@@ -112,9 +113,11 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
             updateAppearance()
         }
 
-        func setSubtleBackground(_ subtle: Bool) {
-            usesSubtleBackground = subtle
-            updateAppearance()
+        override var acceptsFirstResponder: Bool { isEnabled }
+
+        override func keyDown(with event: NSEvent) {
+            guard isEnabled, [36, 49, 76].contains(event.keyCode) else { return super.keyDown(with: event) }
+            sendAction(action, to: target)
         }
 
         override func mouseDown(with event: NSEvent) {
@@ -141,9 +144,10 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
 
         private func setup() {
             wantsLayer = true
-            layer?.cornerRadius = 8
-            layer?.cornerCurve = .continuous
-            layer?.borderWidth = 1
+            layer?.cornerRadius = 17
+            focusRingType = .exterior
+            setAccessibilityElement(true)
+            setAccessibilityRole(.button)
 
             iconView.imageScaling = .scaleProportionallyDown
             iconView.translatesAutoresizingMaskIntoConstraints = false
@@ -156,7 +160,7 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
             let contentStack = NSStackView(views: [iconView, titleLabel])
             contentStack.orientation = .horizontal
             contentStack.alignment = .centerY
-            contentStack.spacing = 8
+            contentStack.spacing = 6
             contentStack.translatesAutoresizingMaskIntoConstraints = false
 
             addSubview(contentStack)
@@ -166,8 +170,8 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
 
                 contentStack.centerXAnchor.constraint(equalTo: centerXAnchor),
                 contentStack.centerYAnchor.constraint(equalTo: centerYAnchor),
-                contentStack.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 12),
-                contentStack.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -12)
+                contentStack.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 8),
+                contentStack.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -8)
             ])
 
             updateAppearance()
@@ -179,26 +183,16 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
             updateAppearance()
         }
 
-        private func updateAppearance() {
-            let activeTint = isEnabled ? tintColor : tintColor.withAlphaComponent(0.36)
-            if usesSubtleBackground {
-                layer?.backgroundColor = NSColor.white.withAlphaComponent(isPressed ? 0.95 : 0.78).cgColor
-            } else {
-                let backgroundAlpha: CGFloat
-                if !isEnabled {
-                    backgroundAlpha = 0.07
-                } else if isPressed {
-                    backgroundAlpha = 0.28
-                } else {
-                    backgroundAlpha = 0.18
-                }
-                layer?.backgroundColor = tintColor.withAlphaComponent(backgroundAlpha).cgColor
-            }
+        override func viewDidChangeEffectiveAppearance() {
+            super.viewDidChangeEffectiveAppearance()
+            effectiveAppearance.performAsCurrentDrawingAppearance { updateAppearance() }
+        }
 
-            layer?.borderColor = MacAssistantUI.Color.hairline.cgColor
-            iconView.contentTintColor = activeTint
-            titleLabel.textColor = isEnabled ? tintColor : tintColor.withAlphaComponent(0.45)
-            alphaValue = isEnabled ? 1 : 0.92
+        private func updateAppearance() {
+            layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(isPressed ? 0.12 : 0).cgColor
+            let color: NSColor = tintColor == .systemRed ? .systemRed : .labelColor
+            iconView.contentTintColor = isEnabled ? color : .disabledControlTextColor
+            titleLabel.textColor = isEnabled ? color : .disabledControlTextColor
         }
     }
 
@@ -281,7 +275,7 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
     private func buildUI() {
         guard let contentView = window?.contentView else { return }
         contentView.wantsLayer = true
-        contentView.layer?.backgroundColor = MacAssistantUI.Color.window.cgColor
+        window?.backgroundColor = MacAssistantUI.Color.window
 
         let toolbar = makeToolbar()
         let content = makeContentView()
@@ -295,7 +289,7 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
             toolbar.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
             toolbar.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
             toolbar.topAnchor.constraint(equalTo: contentView.topAnchor),
-            toolbar.heightAnchor.constraint(equalToConstant: 104),
+            toolbar.heightAnchor.constraint(equalToConstant: 112),
 
             content.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 18),
             content.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -18),
@@ -310,18 +304,10 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
     }
 
     private func makeToolbar() -> NSView {
-        let toolbar = NSView()
-        toolbar.translatesAutoresizingMaskIntoConstraints = false
-        toolbar.wantsLayer = true
-        toolbar.layer?.backgroundColor = NSColor(calibratedRed: 0.97, green: 0.98, blue: 0.99, alpha: 0.96).cgColor
-
-        let eyebrowLabel = NSTextField(labelWithString: "浏览 / 提取压缩包内容")
-        eyebrowLabel.font = .systemFont(ofSize: 11, weight: .semibold)
-        eyebrowLabel.textColor = MacAssistantUI.Color.mutedText
-        eyebrowLabel.translatesAutoresizingMaskIntoConstraints = false
+        let toolbar = LayerBackedView(backgroundColor: MacAssistantUI.Color.window)
 
         let titleLabel = NSTextField(labelWithString: archiveURL.lastPathComponent)
-        titleLabel.font = .systemFont(ofSize: 21, weight: .bold)
+        titleLabel.font = .systemFont(ofSize: 19, weight: .bold)
         titleLabel.textColor = .labelColor
         titleLabel.lineBreakMode = .byTruncatingMiddle
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -332,7 +318,9 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
         pathLabel.lineBreakMode = .byTruncatingMiddle
         pathLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        let titleStack = NSStackView(views: [eyebrowLabel, titleLabel, pathLabel])
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        pathLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let titleStack = NSStackView(views: [titleLabel, pathLabel])
         titleStack.orientation = .vertical
         titleStack.alignment = .leading
         titleStack.spacing = 3
@@ -394,14 +382,11 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
         let buttonStack = NSStackView(views: [addItem, extractItem, extractAllItem, deleteItem, cleanItem, expandItem])
         buttonStack.orientation = .horizontal
         buttonStack.alignment = .centerY
-        buttonStack.spacing = 8
-        buttonStack.translatesAutoresizingMaskIntoConstraints = false
+        buttonStack.spacing = 2
+        let actions = MacGlassSurface(buttonStack, placement: .action, radius: 19, inset: 1)
 
-        let filterLabel = NSTextField(labelWithString: "过滤器：")
-        filterLabel.font = .systemFont(ofSize: 12, weight: .semibold)
-        filterLabel.textColor = MacAssistantUI.Color.mutedText
-        filterLabel.translatesAutoresizingMaskIntoConstraints = false
-
+        filterPopup.setAccessibilityLabel("筛选文件类型")
+        sortPopup.setAccessibilityLabel("排序方式")
         filterPopup.items = ["全部", "文件", "文件夹"]
         filterPopup.target = self
         filterPopup.action = #selector(filterChanged)
@@ -419,34 +404,33 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
 
         let viewButton = smallToolbarIcon("list.bullet", action: #selector(toggleListDensity))
         let settingsButton = smallToolbarIcon("gearshape", action: #selector(openArchiveSettings))
-        let aboutButton = smallToolbarIcon("a.circle", action: #selector(showArchiveInfo))
-        let rightStack = NSStackView(views: [buttonStack, filterLabel, filterPopup, sortPopup, searchField, viewButton, settingsButton, aboutButton])
-        rightStack.orientation = .horizontal
-        rightStack.alignment = .centerY
-        rightStack.spacing = 10
-        rightStack.translatesAutoresizingMaskIntoConstraints = false
-
-        let separator = NSView()
-        separator.translatesAutoresizingMaskIntoConstraints = false
-        separator.wantsLayer = true
-        separator.layer?.backgroundColor = MacAssistantUI.Color.hairline.cgColor
-
-        toolbar.addSubview(titleStack)
-        toolbar.addSubview(rightStack)
-        toolbar.addSubview(separator)
+        let aboutButton = smallToolbarIcon("info.circle", action: #selector(showArchiveInfo))
+        for (button, label) in [(viewButton, "切换列表密度"), (settingsButton, "压缩设置"), (aboutButton, "压缩包信息")] {
+            button.toolTip = label
+            button.setAccessibilityLabel(label)
+        }
+        let utilityStack = NSStackView(views: [viewButton, settingsButton, aboutButton])
+        utilityStack.spacing = 2
+        let utilities = MacGlassSurface(utilityStack, placement: .action)
+        let filters = NSStackView(views: [filterPopup, sortPopup, searchField])
+        filters.alignment = .centerY
+        filters.spacing = 8
+        filters.translatesAutoresizingMaskIntoConstraints = false
+        [titleStack, utilities, actions, filters].forEach { toolbar.addSubview($0) }
 
         NSLayoutConstraint.activate([
-            titleStack.leadingAnchor.constraint(equalTo: toolbar.leadingAnchor, constant: 28),
-            titleStack.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor, constant: 6),
-            titleStack.trailingAnchor.constraint(lessThanOrEqualTo: rightStack.leadingAnchor, constant: -24),
-
-            rightStack.trailingAnchor.constraint(equalTo: toolbar.trailingAnchor, constant: -20),
-            rightStack.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor, constant: 8),
-
-            separator.leadingAnchor.constraint(equalTo: toolbar.leadingAnchor),
-            separator.trailingAnchor.constraint(equalTo: toolbar.trailingAnchor),
-            separator.bottomAnchor.constraint(equalTo: toolbar.bottomAnchor),
-            separator.heightAnchor.constraint(equalToConstant: 1)
+            titleStack.leadingAnchor.constraint(equalTo: toolbar.leadingAnchor, constant: 22),
+            titleStack.topAnchor.constraint(equalTo: toolbar.topAnchor, constant: 8),
+            titleStack.trailingAnchor.constraint(lessThanOrEqualTo: utilities.leadingAnchor, constant: -20),
+            utilities.trailingAnchor.constraint(equalTo: toolbar.trailingAnchor, constant: -18),
+            utilities.centerYAnchor.constraint(equalTo: titleStack.centerYAnchor),
+            actions.leadingAnchor.constraint(equalTo: toolbar.leadingAnchor, constant: 18),
+            actions.bottomAnchor.constraint(equalTo: toolbar.bottomAnchor, constant: -8),
+            actions.trailingAnchor.constraint(lessThanOrEqualTo: filters.leadingAnchor, constant: -14),
+            filterPopup.widthAnchor.constraint(equalToConstant: 96),
+            sortPopup.widthAnchor.constraint(equalToConstant: 120),
+            filters.trailingAnchor.constraint(equalTo: utilities.trailingAnchor),
+            filters.centerYAnchor.constraint(equalTo: actions.centerYAnchor)
         ])
 
         return toolbar
@@ -484,7 +468,6 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
             image: configuredSymbol(named: symbol, pointSize: 13, weight: .medium),
             tint: MacAssistantUI.Color.mutedText
         )
-        button.setSubtleBackground(true)
         button.target = self
         button.action = action
         button.isEnabled = true
@@ -502,7 +485,7 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
         splitView.dividerStyle = .thin
         splitView.translatesAutoresizingMaskIntoConstraints = false
 
-        let sidebar = makeSidebarView()
+        let sidebar = MacGlassSurface(makeSidebarView(), placement: .sidebar, radius: 16)
         let list = makeListContainer()
         let inspector = makeInspectorView()
 
@@ -513,14 +496,14 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
         splitView.setHoldingPriority(.init(260), forSubviewAt: 2)
 
         NSLayoutConstraint.activate([
-            sidebar.widthAnchor.constraint(equalToConstant: 260),
+            sidebar.widthAnchor.constraint(equalToConstant: 232),
             inspector.widthAnchor.constraint(equalToConstant: 304)
         ])
         return splitView
     }
 
     private func makeSidebarView() -> NSView {
-        let container = panelView()
+        let container = LayerBackedView()
         let titleLabel = panelTitle("目录")
         let scrollView = NSScrollView()
         scrollView.hasVerticalScroller = true
@@ -544,7 +527,7 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
         let column = NSTableColumn(identifier: Column.name)
         column.title = ""
         column.minWidth = 180
-        column.width = 236
+        column.width = 208
         sidebarOutlineView.addTableColumn(column)
         sidebarOutlineView.outlineTableColumn = column
 
@@ -581,7 +564,7 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
         let titleLabel = panelTitle("预览与信息")
 
         let previewWell = LayerBackedView(
-            backgroundColor: NSColor(calibratedRed: 0.93, green: 0.96, blue: 1.0, alpha: 0.78),
+            backgroundColor: MacAssistantUI.Color.cardHover,
             cornerRadius: 10,
             borderColor: MacAssistantUI.Color.hairline,
             borderWidth: 1
@@ -633,7 +616,11 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
         container.addSubview(previewSubtitleLabel)
         container.addSubview(detailsStack)
 
+        let preferredHeight = previewWell.heightAnchor.constraint(equalToConstant: 190)
+        preferredHeight.priority = .defaultLow
         NSLayoutConstraint.activate([
+            preferredHeight,
+            detailsStack.bottomAnchor.constraint(lessThanOrEqualTo: container.bottomAnchor, constant: -12),
             titleLabel.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 16),
             titleLabel.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -16),
             titleLabel.topAnchor.constraint(equalTo: container.topAnchor, constant: 13),
@@ -641,7 +628,7 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
             previewWell.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 18),
             previewWell.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -18),
             previewWell.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 16),
-            previewWell.heightAnchor.constraint(equalToConstant: 190),
+            previewWell.heightAnchor.constraint(greaterThanOrEqualToConstant: 64),
 
             previewImageView.leadingAnchor.constraint(equalTo: previewWell.leadingAnchor, constant: 18),
             previewImageView.trailingAnchor.constraint(equalTo: previewWell.trailingAnchor, constant: -18),
@@ -672,7 +659,7 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
 
     private func panelView() -> NSView {
         LayerBackedView(
-            backgroundColor: NSColor.white.withAlphaComponent(0.82),
+            backgroundColor: MacAssistantUI.Color.card,
             cornerRadius: 10,
             borderColor: MacAssistantUI.Color.hairline,
             borderWidth: 1
@@ -702,16 +689,13 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
         value.lineBreakMode = .byTruncatingMiddle
         value.translatesAutoresizingMaskIntoConstraints = false
 
-        let separator = NSView()
-        separator.translatesAutoresizingMaskIntoConstraints = false
-        separator.wantsLayer = true
-        separator.layer?.backgroundColor = MacAssistantUI.Color.hairline.cgColor
+        let separator = LayerBackedView(backgroundColor: MacAssistantUI.Color.separator)
 
         row.addSubview(titleLabel)
         row.addSubview(value)
         row.addSubview(separator)
         NSLayoutConstraint.activate([
-            row.heightAnchor.constraint(equalToConstant: 38),
+            row.heightAnchor.constraint(equalToConstant: 33),
 
             titleLabel.leadingAnchor.constraint(equalTo: row.leadingAnchor),
             titleLabel.centerYAnchor.constraint(equalTo: row.centerYAnchor),
@@ -748,7 +732,7 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
         outlineView.backgroundColor = .clear
         outlineView.gridStyleMask = [.solidHorizontalGridLineMask]
         outlineView.gridColor = MacAssistantUI.Color.hairline
-        outlineView.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
+        outlineView.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
         outlineView.registerForDraggedTypes([.fileURL])
         outlineView.setDraggingSourceOperationMask(.copy, forLocal: false)
         outlineView.target = self
@@ -756,15 +740,15 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
 
         let nameColumn = NSTableColumn(identifier: Column.name)
         nameColumn.title = "名称"
-        nameColumn.minWidth = 220
-        nameColumn.width = 300
+        nameColumn.minWidth = 156
+        nameColumn.width = 156
         outlineView.addTableColumn(nameColumn)
         outlineView.outlineTableColumn = nameColumn
 
         let sizeColumn = NSTableColumn(identifier: Column.size)
         sizeColumn.title = "大小"
         sizeColumn.minWidth = 72
-        sizeColumn.width = 80
+        sizeColumn.width = 74
         outlineView.addTableColumn(sizeColumn)
 
         let modifiedColumn = NSTableColumn(identifier: Column.modified)
@@ -776,26 +760,21 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
         let kindColumn = NSTableColumn(identifier: Column.kind)
         kindColumn.title = "种类"
         kindColumn.minWidth = 92
-        kindColumn.width = 104
+        kindColumn.width = 92
         outlineView.addTableColumn(kindColumn)
+        outlineView.sizeLastColumnToFit()
 
         return scrollView
     }
 
     private func makeFooter() -> NSView {
-        let footer = NSView()
-        footer.translatesAutoresizingMaskIntoConstraints = false
-        footer.wantsLayer = true
-        footer.layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
+        let footer = LayerBackedView(backgroundColor: MacAssistantUI.Color.card)
 
         statusLabel.font = .systemFont(ofSize: 13, weight: .medium)
         statusLabel.textColor = .labelColor
         statusLabel.alignment = .center
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
-        let separator = NSView()
-        separator.translatesAutoresizingMaskIntoConstraints = false
-        separator.wantsLayer = true
-        separator.layer?.backgroundColor = NSColor.separatorColor.withAlphaComponent(0.55).cgColor
+        let separator = LayerBackedView(backgroundColor: MacAssistantUI.Color.separator)
 
         footer.addSubview(separator)
         footer.addSubview(statusLabel)
@@ -1204,7 +1183,7 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
         previewSubtitleLabel.stringValue = "左侧选择目录，中央选择文件后，这里会显示缩略图和属性。"
         previewSizeValue.stringValue = "--"
         previewPathValue.stringValue = selectedDirectoryPath ?? archiveURL.lastPathComponent
-        previewKindValue.stringValue = "ZIP 归档"
+        previewKindValue.stringValue = service.formatTitle + " 归档"
         previewModifiedValue.stringValue = "--"
     }
 
@@ -1268,14 +1247,13 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
 
     private func makePreviewResult(entry: ArchiveBrowserEntry, password: String?) -> PreviewResult {
         do {
-            let url = try service.extractForPreview(entry: entry, password: password)
-            if isImageEntry(entry), let image = NSImage(contentsOf: url) {
-                return .image(image)
+            return try service.withPreviewFile(entry: entry, password: password) { url in
+                if isImageEntry(entry), let image = NSImage(data: try Data(contentsOf: url)) {
+                    return .image(image)
+                }
+                if isTextEntry(entry) { return .text(try textPreview(from: url)) }
+                return .fallback
             }
-            if isTextEntry(entry) {
-                return .text(try textPreview(from: url))
-            }
-            return .fallback
         } catch ArchiveBrowserError.passwordRequired {
             return .passwordRequired
         } catch {
@@ -1343,8 +1321,10 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
     }
 
     private func textPreview(from url: URL) throws -> String {
-        let data = try Data(contentsOf: url, options: .mappedIfSafe)
-        let limit = min(data.count, 200_000)
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        let limit = 200_000
+        let data = try handle.read(upToCount: limit + 1) ?? Data()
         let sample = data.prefix(limit)
         let text = String(data: sample, encoding: .utf8)
             ?? String(data: sample, encoding: .utf16)

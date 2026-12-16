@@ -1,12 +1,11 @@
 import AppKit
 import ApplicationServices
-import Carbon.HIToolbox
 import Foundation
 import QuickLookUI
 
 final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanelDataSource, QLPreviewPanelDelegate {
     private enum Layout {
-        static let defaultSize = NSSize(width: 320, height: 500)
+        static let defaultSize = NSSize(width: 392, height: 548)
         static let minSize = NSSize(width: 300, height: 420)
         static let previewSize = NSSize(width: 760, height: 620)
         static let screenMargin: CGFloat = 36
@@ -22,11 +21,6 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
         static let favorites = "__favorites__"
     }
 
-    private enum PanelHotKeyAction {
-        case shortcut(ClipboardShortcut)
-        case pasteVisibleItem(Int)
-    }
-
     private let controller: ClipboardHistoryController
     private let searchField = MacSearchField()
     private let filterScrollView = ClipboardFilterScrollView()
@@ -40,11 +34,10 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
     private let footerActionLabel = NSTextField(labelWithString: "")
     private var localOutsideClickMonitor: Any?
     private var globalOutsideClickMonitor: Any?
-    private var keyboardEventTap: CFMachPort?
-    private var keyboardEventTapRunLoopSource: CFRunLoopSource?
-    private var panelHotKeyRefs: [EventHotKeyRef] = []
-    private var panelHotKeyHandlerRef: EventHandlerRef?
-    private var panelHotKeyActions: [UInt32: PanelHotKeyAction] = [:]
+    private var searchTask: DispatchWorkItem?
+    private var searchID = UUID()
+    private var isSearching = false
+    private let searchQueue = DispatchQueue(label: "com.fusheng.mac-tool.clipboard.search", qos: .userInitiated)
     private var selectedApplication = Filter.allApplications
     private var selectedItemID: UUID?
     private var displayedItems: [ClipboardHistoryItem] = []
@@ -67,7 +60,6 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
     private var previewedItemID: UUID?
     private var quickLookKeyMonitor: Any?
     private var ignoreOutsideClicksUntil: TimeInterval = 0
-    private let panelHotKeySignature = OSType(0x434C5050)
 
     init(controller: ClipboardHistoryController) {
         self.controller = controller
@@ -95,9 +87,7 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
         panel.onOrderOut = { [weak self] in
             self?.closeQuickLookPreview()
             self?.removeOutsideClickMonitors()
-            self?.removeKeyboardEventTap()
-            self?.unregisterPanelHotKeys()
-            self?.removePanelHotKeyHandler()
+            self?.cancelSearch()
             self?.controller.panelDidClose()
         }
         buildUI()
@@ -105,9 +95,7 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
 
     deinit {
         NotificationCenter.default.removeObserver(self)
-        unregisterPanelHotKeys()
-        removeKeyboardEventTap()
-        removePanelHotKeyHandler()
+        searchTask?.cancel()
     }
 
     required init?(coder: NSCoder) {
@@ -120,41 +108,50 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
         positionAtTopRight()
         window?.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         window?.level = Layout.panelLevel
+        resetSearchSession()
         window?.makeKeyAndOrderFront(nil)
         window?.orderFrontRegardless()
-        window?.makeFirstResponder(nil)
         installOutsideClickMonitors()
-        registerPanelHotKeys()
-        installKeyboardEventTap()
-        clearSelection()
-        window?.layoutIfNeeded()
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.window?.isVisible == true else { return }
-            self.rebuildApplicationFilter()
-            self.rebuildList()
-        }
     }
 
-    func reload() {
+    func resetSearchSession() {
+        cancelSearch()
+        if previewPanel?.isVisible == true { closeQuickLookPreview() }
+        searchField.unmarkText()
+        searchField.inputContext?.discardMarkedText()
+        selectedApplication = Filter.allApplications
+        clearSelection()
+        searchField.text = ""
+        searchField.focusForEditing()
+        window?.layoutIfNeeded()
         rebuildApplicationFilter()
         rebuildList()
     }
 
+    func reload() {
+        guard window?.isVisible == true else { return }
+        rebuildApplicationFilter()
+        if searchField.text.isEmpty { rebuildList() }
+        else { performDebouncedSearch(searchField.text) }
+    }
+
     func hideIfNeededAfterPaste() {
-        if !isPinned {
+        if isPinned {
+            if previewPanel?.isVisible == true { closeQuickLookPreview() }
+            (window as? ClipboardPanel)?.returnFocusToApplication()
+        } else {
             window?.orderOut(nil)
         }
     }
 
     private func buildUI() {
-        guard let contentView = window?.contentView else { return }
-        contentView.wantsLayer = true
-        contentView.layer?.backgroundColor = MacAssistantUI.Color.window.cgColor
-        contentView.layer?.cornerRadius = 14
-        contentView.layer?.cornerCurve = .continuous
+        guard let window else { return }
+        let contentView = LayerBackedView()
+        MacGlassSurface.installPanel(in: window, content: contentView, radius: 20)
 
         let root = NSStackView()
         root.orientation = .vertical
+        root.alignment = .leading
         root.spacing = 0
         root.translatesAutoresizingMaskIntoConstraints = false
         contentView.addSubview(root)
@@ -170,6 +167,7 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
         root.addArrangedSubview(buildFilterBar())
         root.addArrangedSubview(buildScrollView())
         root.addArrangedSubview(buildFooter())
+        for child in root.arrangedSubviews { child.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true }
     }
 
     private func resetPanelSize() {
@@ -203,31 +201,17 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
     }
 
     private func buildHeader() -> NSView {
-        let header = LayerBackedView(backgroundColor: NSColor.white.withAlphaComponent(0.42))
+        let header = LayerBackedView()
         header.translatesAutoresizingMaskIntoConstraints = false
         header.heightAnchor.constraint(equalToConstant: 52).isActive = true
 
-        searchField.placeholder = "搜索剪贴板..."
+        searchField.placeholder = "搜索内容、应用或文件名"
         searchField.onChange = { [weak self] text in
+            self?.selectedItemID = nil
             self?.performDebouncedSearch(text)
         }
-        searchField.onKeyCommand = { [weak self] event in
-            self?.handleKeyDown(event) ?? false
-        }
-        searchField.onCompositionChange = { [weak self] isComposing in
-            guard let self else { return }
-            if isComposing {
-                // Carbon hot keys otherwise swallow candidate-selection keys before AppKit.
-                self.unregisterPanelHotKeys()
-            } else {
-                // Finish delivering the commit key before restoring panel hot keys.
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, self.window?.isVisible == true,
-                          !self.searchField.hasMarkedText() else { return }
-                    self.registerPanelHotKeys()
-                }
-            }
-        }
+        searchField.setAccessibilityLabel("搜索剪贴板")
+        searchField.toolTip = "⌘F 选中搜索词 · Tab 切换筛选 · Esc 清空或关闭"
         header.addSubview(searchField)
 
         clearButton.tintColor = .secondaryLabelColor
@@ -244,31 +228,23 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
         pinButton.toolTip = "置顶面板"
         header.addSubview(pinButton)
 
-        let divider = MacAssistantUI.separator()
-        header.addSubview(divider)
-
         NSLayoutConstraint.activate([
             searchField.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 12),
             searchField.trailingAnchor.constraint(equalTo: clearButton.leadingAnchor, constant: -8),
-            searchField.topAnchor.constraint(equalTo: header.topAnchor, constant: 12),
-            searchField.heightAnchor.constraint(equalToConstant: 28),
+            searchField.centerYAnchor.constraint(equalTo: header.centerYAnchor),
 
             clearButton.trailingAnchor.constraint(equalTo: pinButton.leadingAnchor, constant: -4),
             clearButton.centerYAnchor.constraint(equalTo: searchField.centerYAnchor),
 
             pinButton.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: -10),
-            pinButton.centerYAnchor.constraint(equalTo: searchField.centerYAnchor),
-
-            divider.leadingAnchor.constraint(equalTo: header.leadingAnchor),
-            divider.trailingAnchor.constraint(equalTo: header.trailingAnchor),
-            divider.bottomAnchor.constraint(equalTo: header.bottomAnchor)
+            pinButton.centerYAnchor.constraint(equalTo: searchField.centerYAnchor)
         ])
 
         return header
     }
 
     private func buildFilterBar() -> NSView {
-        let bar = LayerBackedView(backgroundColor: NSColor.white.withAlphaComponent(0.20))
+        let bar = LayerBackedView()
         bar.layer?.masksToBounds = true
         bar.heightAnchor.constraint(equalToConstant: 40).isActive = true
 
@@ -315,6 +291,8 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
     private func buildScrollView() -> NSScrollView {
         let scrollView = listScrollView
         scrollView.hasVerticalScroller = true
+        scrollView.autohidesScrollers = true
+        scrollView.scrollerStyle = .overlay
         scrollView.hasHorizontalScroller = false
         scrollView.drawsBackground = false
         scrollView.translatesAutoresizingMaskIntoConstraints = false
@@ -355,10 +333,7 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
     }
 
     private func buildFooter() -> NSView {
-        let footer = NSView()
-        footer.wantsLayer = true
-        footer.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.28).cgColor
-        footer.translatesAutoresizingMaskIntoConstraints = false
+        let footer = LayerBackedView()
         footer.heightAnchor.constraint(equalToConstant: 32).isActive = true
 
         [footerCountLabel, footerActionLabel].forEach { label in
@@ -367,8 +342,12 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
             label.translatesAutoresizingMaskIntoConstraints = false
             footer.addSubview(label)
         }
+        footerCountLabel.lineBreakMode = .byTruncatingTail
         footerCountLabel.alignment = .left
         footerActionLabel.alignment = .right
+        footerActionLabel.lineBreakMode = .byTruncatingTail
+        footerActionLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        footerCountLabel.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
 
         NSLayoutConstraint.activate([
             footerCountLabel.leadingAnchor.constraint(equalTo: footer.leadingAnchor, constant: 10),
@@ -457,6 +436,10 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
         updateFooter()
         if items.isEmpty {
             renderedRange = 0..<0
+            if isSearching {
+                showEmptyList(title: "正在搜索", detail: "", symbolName: "magnifyingglass")
+                return
+            }
             if controller.isLoadingHistory {
                 showEmptyList(
                     title: "正在加载剪贴板历史",
@@ -468,7 +451,7 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
             }
             showEmptyList(
                 title: controller.history.isEmpty ? "暂无剪贴板历史" : "没有匹配结果",
-                detail: controller.history.isEmpty ? "复制内容后会出现在这里。" : "换个关键词或切换到全部应用。",
+                detail: controller.history.isEmpty ? (controller.configuration.recordingPaused || !controller.configuration.enabled ? "记录已暂停，可在剪贴板设置中开启。" : "复制后可在这里搜索、预览和粘贴。") : "换个关键词，或按 Esc 清除筛选。",
                 symbolName: controller.history.isEmpty ? "doc.on.clipboard" : "magnifyingglass"
             )
         } else {
@@ -665,6 +648,7 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
             item: item,
             selected: selectedItemID == item.id,
             onSelect: { [weak self] selected in
+                self?.focusClipboardListIfNeeded()
                 self?.selectItem(selected.id, scrollToSelection: false)
             },
             onPaste: { [weak self] selected, mode in
@@ -694,16 +678,19 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
     }
 
     private func updateFooter() {
-        let favoriteCount = controller.history.filter(\.isFavorite).count
-        footerCountLabel.stringValue = favoriteCount > 0
-            ? "共 \(controller.history.count) 条记录，\(favoriteCount) 条收藏"
-            : "共 \(controller.history.count) 条记录"
-        let shortcuts = controller.configuration.shortcuts
-        let pasteBinding = shortcuts.binding(for: .pasteSelected)
-        let menuBinding = shortcuts.binding(for: .showActionsMenu)
-        let pasteText = pasteBinding.enabled ? "\(pasteBinding.hotKey.displayText) 粘贴" : "右键粘贴"
-        let menuText = menuBinding.enabled ? "\(menuBinding.hotKey.displayText) 更多" : "右键更多"
-        footerActionLabel.stringValue = "\(pasteText)  |  \(menuText)"
+        let config = controller.configuration
+        let filtered = !searchField.text.isEmpty || selectedApplication != Filter.allApplications
+        let prefix = !config.enabled ? "未启用 · " : config.recordingPaused ? "已暂停 · " : ""
+        footerCountLabel.stringValue = isSearching ? "正在搜索…" : prefix + (filtered ? "匹配 " : "共 ") + "\(displayedItems.count) 条"
+        let actions: [(ClipboardShortcut, String)] = [(.pasteSelected, "粘贴"), (.pastePlainText, "纯文本"), (.showActionsMenu, "更多")]
+        footerActionLabel.stringValue = actions.compactMap { shortcut, label in
+            let binding = config.shortcuts.binding(for: shortcut)
+            return binding.enabled ? "\(binding.hotKey.displayText) \(label)" : nil
+        }.joined(separator: "    ")
+        footerActionLabel.toolTip = ClipboardShortcut.allCases.compactMap { shortcut in
+            let binding = config.shortcuts.binding(for: shortcut)
+            return binding.enabled ? "\(binding.hotKey.displayText)  \(shortcut.title)" : nil
+        }.joined(separator: "\n")
     }
 
     private func filteredItems() -> [ClipboardHistoryItem] {
@@ -725,26 +712,35 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
         }
     }
 
+    private func cancelSearch() {
+        searchID = UUID()
+        searchTask?.cancel()
+        searchTask = nil
+        isSearching = false
+        searchResults = []
+    }
+
     private func performDebouncedSearch(_ text: String) {
+        cancelSearch()
+        if previewPanel?.isVisible == true { closeQuickLookPreview() }
         let query = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else {
-            searchResults = []
-            scheduleListRebuild()
-            return
+        guard !query.isEmpty else { rebuildList(); return }
+        // Never allow Return or a double click to paste a previous query's result.
+        isSearching = true
+        rebuildList()
+        let id = searchID
+        let snapshot = controller.history
+        let task = DispatchWorkItem { [weak self] in
+            let matches = ClipboardHistoryStore.matching(snapshot, query: query, limit: snapshot.count)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.searchID == id else { return }
+                self.isSearching = false
+                self.searchResults = matches
+                self.rebuildList()
+            }
         }
-        let applicationKey = selectedApplication == Filter.allApplications || selectedApplication == Filter.favorites
-            ? nil
-            : selectedApplication
-        controller.searchHistoryAsync(
-            query,
-            applicationKey: applicationKey,
-            favoritesOnly: selectedApplication == Filter.favorites,
-            limit: controller.configuration.maxHistoryCount
-        ) { [weak self] results in
-            guard let self, self.searchField.text.trimmingCharacters(in: .whitespacesAndNewlines) == query else { return }
-            self.searchResults = results
-            self.scheduleListRebuild()
-        }
+        searchTask = task
+        searchQueue.asyncAfter(deadline: .now() + (snapshot.count > 200 ? 0.045 : 0), execute: task)
     }
 
     private func appFilterKey(for item: ClipboardHistoryItem) -> String {
@@ -770,7 +766,7 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
 
         guard let currentIndex = buttons.firstIndex(where: { $0.bundleId == selectedApplication }) else { return false }
 
-        let targetIndex = min(max(currentIndex + offset, 0), buttons.count - 1)
+        let targetIndex = (currentIndex + offset + buttons.count) % buttons.count
         guard targetIndex != currentIndex else { return true }
 
         selectApplicationFilter(buttons[targetIndex].bundleId)
@@ -779,6 +775,7 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
 
     private func selectApplicationFilter(_ bundleId: String) {
         guard selectedApplication != bundleId else { return }
+        if previewPanel?.isVisible == true { closeQuickLookPreview() }
         selectedApplication = bundleId
         selectedItemID = nil
         updateApplicationFilterSelection()
@@ -844,6 +841,7 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
     @objc private func togglePinned() {
         isPinned.toggle()
         window?.level = Layout.panelLevel
+        pinButton.toolTip = isPinned ? "取消置顶" : "置顶面板"
         pinButton.symbolName = isPinned ? "pin.fill" : "pin"
         pinButton.tintColor = isPinned ? MacAssistantUI.Color.blue : .secondaryLabelColor
     }
@@ -871,6 +869,12 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
     }
 
     @objc private func clearUnfavoritedItems() {
+        let alert = NSAlert()
+        alert.messageText = "清理未收藏的记录？"
+        alert.informativeText = "所有应用的未收藏记录都将被删除，此操作无法撤销。"
+        alert.addButton(withTitle: "取消")
+        alert.addButton(withTitle: "清理")
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
         controller.clearUnfavorited()
         selectedItemID = nil
         rebuildApplicationFilter()
@@ -888,9 +892,9 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
         alert.messageText = "清理\(kind.title)记录？"
         alert.informativeText = "将删除 \(count) 条未收藏的\(kind.title)记录，收藏会保留。"
         alert.alertStyle = .warning
-        alert.addButton(withTitle: "清理")
         alert.addButton(withTitle: "取消")
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        alert.addButton(withTitle: "清理")
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
         controller.clearItems(kind: kind)
         selectedItemID = nil
         rebuildApplicationFilter()
@@ -902,9 +906,9 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
         alert.messageText = "清空全部剪贴板历史？"
         alert.informativeText = "这会删除收藏和未收藏记录。"
         alert.alertStyle = .warning
-        alert.addButton(withTitle: "清空")
         alert.addButton(withTitle: "取消")
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        alert.addButton(withTitle: "清空")
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
         controller.clearAll()
         selectedItemID = nil
         rebuildApplicationFilter()
@@ -934,194 +938,10 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
         }
     }
 
-    private func registerPanelHotKeys() {
-        unregisterPanelHotKeys()
-        guard !searchField.hasMarkedText() else { return }
-        installPanelHotKeyHandlerIfNeeded()
-
-        var nextID: UInt32 = 1
-        for shortcut in ClipboardShortcut.allCases where shortcut != .pasteVisibleItem {
-            let binding = controller.configuration.shortcuts.binding(for: shortcut)
-            guard binding.enabled else { continue }
-            registerPanelHotKey(
-                id: nextID,
-                keyCode: binding.hotKey.keyCode,
-                modifiers: binding.hotKey.carbonModifiers,
-                action: .shortcut(shortcut)
-            )
-            nextID += 1
-        }
-
-        let visibleBinding = controller.configuration.shortcuts.binding(for: .pasteVisibleItem)
-        if visibleBinding.enabled {
-            for (index, keyCode) in [18, 19, 20, 21, 23, 22, 26, 28, 25].enumerated() {
-                registerPanelHotKey(
-                    id: nextID,
-                    keyCode: UInt32(keyCode),
-                    modifiers: visibleBinding.hotKey.carbonModifiers,
-                    action: .pasteVisibleItem(index)
-                )
-                nextID += 1
-            }
-        }
-    }
-
-    private func installPanelHotKeyHandlerIfNeeded() {
-        guard panelHotKeyHandlerRef == nil else { return }
-        var eventType = EventTypeSpec(
-            eventClass: OSType(kEventClassKeyboard),
-            eventKind: UInt32(kEventHotKeyPressed)
-        )
-        let selfPointer = Unmanaged.passUnretained(self).toOpaque()
-        let status = InstallEventHandler(
-            GetApplicationEventTarget(),
-            { _, eventRef, userData -> OSStatus in
-                guard let eventRef, let userData else { return noErr }
-                var hotKeyID = EventHotKeyID()
-                GetEventParameter(
-                    eventRef,
-                    EventParamName(kEventParamDirectObject),
-                    EventParamType(typeEventHotKeyID),
-                    nil,
-                    MemoryLayout<EventHotKeyID>.size,
-                    nil,
-                    &hotKeyID
-                )
-                let controller = Unmanaged<ClipboardHistoryWindowController>
-                    .fromOpaque(userData)
-                    .takeUnretainedValue()
-                return controller.handlePanelHotKey(hotKeyID) ? noErr : OSStatus(eventNotHandledErr)
-            },
-            1,
-            &eventType,
-            selfPointer,
-            &panelHotKeyHandlerRef
-        )
-        if status != noErr {
-            AppLogger.shared.error("剪贴板面板快捷键监听失败：\(status)")
-        }
-    }
-
-    private func removePanelHotKeyHandler() {
-        if let panelHotKeyHandlerRef {
-            RemoveEventHandler(panelHotKeyHandlerRef)
-            self.panelHotKeyHandlerRef = nil
-        }
-    }
-
-    private func registerPanelHotKey(id: UInt32, keyCode: UInt32, modifiers: UInt32, action: PanelHotKeyAction) {
-        var hotKeyRef: EventHotKeyRef?
-        let hotKeyID = EventHotKeyID(signature: panelHotKeySignature, id: id)
-        let status = RegisterEventHotKey(
-            keyCode,
-            modifiers,
-            hotKeyID,
-            GetApplicationEventTarget(),
-            0,
-            &hotKeyRef
-        )
-        if status == noErr, let hotKeyRef {
-            panelHotKeyRefs.append(hotKeyRef)
-            panelHotKeyActions[id] = action
-        } else {
-            AppLogger.shared.error("剪贴板面板快捷键注册失败：keyCode=\(keyCode), modifiers=\(modifiers), status=\(status)")
-        }
-    }
-
-    private func unregisterPanelHotKeys() {
-        for hotKeyRef in panelHotKeyRefs {
-            UnregisterEventHotKey(hotKeyRef)
-        }
-        panelHotKeyRefs.removeAll()
-        panelHotKeyActions.removeAll()
-    }
-
-    private func handlePanelHotKey(_ hotKeyID: EventHotKeyID) -> Bool {
-        guard hotKeyID.signature == panelHotKeySignature,
-              window?.isVisible == true,
-              !searchField.hasMarkedText(),
-              let action = panelHotKeyActions[hotKeyID.id] else {
-            return false
-        }
-
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.window?.isVisible == true,
-                  !self.searchField.hasMarkedText() else { return }
-            switch action {
-            case .shortcut(let shortcut):
-                _ = self.handleShortcutAction(shortcut)
-            case .pasteVisibleItem(let index):
-                _ = self.pasteShortcut(at: index)
-            }
-        }
-        return true
-    }
-
-    private func installKeyboardEventTap() {
-        removeKeyboardEventTap()
-        guard AXIsProcessTrusted() else { return }
-
-        let selfPointer = Unmanaged.passUnretained(self).toOpaque()
-        guard let eventTap = CGEvent.tapCreate(
-            tap: .cgSessionEventTap,
-            place: .headInsertEventTap,
-            options: .defaultTap,
-            eventsOfInterest: CGEventMask(1 << CGEventType.keyDown.rawValue),
-            callback: { _, type, event, userInfo in
-                guard let userInfo else {
-                    return Unmanaged.passUnretained(event)
-                }
-                let controller = Unmanaged<ClipboardHistoryWindowController>
-                    .fromOpaque(userInfo)
-                    .takeUnretainedValue()
-                return controller.handleKeyboardTap(type: type, event: event)
-            },
-            userInfo: selfPointer
-        ) else {
-            AppLogger.shared.error("剪贴板快捷键事件拦截失败，请确认辅助功能权限已授权。")
-            return
-        }
-
-        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, eventTap, 0)
-        keyboardEventTap = eventTap
-        keyboardEventTapRunLoopSource = source
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-        CGEvent.tapEnable(tap: eventTap, enable: true)
-    }
-
-    private func removeKeyboardEventTap() {
-        if let source = keyboardEventTapRunLoopSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
-            keyboardEventTapRunLoopSource = nil
-        }
-        if let eventTap = keyboardEventTap {
-            CGEvent.tapEnable(tap: eventTap, enable: false)
-            CFMachPortInvalidate(eventTap)
-            keyboardEventTap = nil
-        }
-    }
-
-    private func handleKeyboardTap(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
-        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if let keyboardEventTap {
-                CGEvent.tapEnable(tap: keyboardEventTap, enable: true)
-            }
-            return Unmanaged.passUnretained(event)
-        }
-
-        guard type == .keyDown,
-              window?.isVisible == true,
-              let nsEvent = NSEvent(cgEvent: event) else {
-            return Unmanaged.passUnretained(event)
-        }
-
-        return handleKeyDown(nsEvent) ? nil : Unmanaged.passUnretained(event)
-    }
-
     private func closeIfClickedOutside(localEvent event: NSEvent) {
         guard !isPinned, window?.isVisible == true else { return }
         guard Date.timeIntervalSinceReferenceDate >= ignoreOutsideClicksUntil else { return }
-        if event.window !== window {
+        if event.window !== window && event.window !== previewPanel {
             window?.orderOut(nil)
         }
     }
@@ -1179,14 +999,31 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
     private func handleKeyDown(_ event: NSEvent) -> Bool {
         // Let the original event reach the input method without invoking panel actions.
         guard !searchField.hasMarkedText() else { return false }
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let flags = event.modifierFlags.intersection([.command, .shift, .control, .option])
+        let editing = window?.firstResponder === searchField
+        if event.isARepeat, [36, 76, 53].contains(event.keyCode) { return true }
         if event.keyCode == 53 {
-            window?.orderOut(nil)
+            if previewPanel?.isVisible == true { closeQuickLookPreview() }
+            else if !searchField.text.isEmpty { searchField.text = ""; searchField.focusForEditing() }
+            else if selectedApplication != Filter.allApplications { selectApplicationFilter(Filter.allApplications) }
+            else { window?.orderOut(nil) }
             return true
         }
-
-        if event.keyCode == 51, window?.firstResponder !== searchField {
-            return deleteSelectedItem()
+        if event.keyCode == 51 || event.keyCode == 117 {
+            searchField.focusForEditing()
+            return searchField.handleTextInput(from: event)
+        }
+        if flags == .command, [0, 3].contains(event.keyCode) {
+            searchField.focusForEditing(selectAll: true)
+            return true
+        }
+        if flags == .command, event.keyCode == 9 {
+            searchField.focusForEditing()
+            return searchField.handleTextInput(from: event)
+        }
+        if editing, !searchField.text.isEmpty, [123, 124, 49].contains(event.keyCode), flags.isEmpty,
+           previewPanel?.isVisible != true {
+            return searchField.handleTextInput(from: event)
         }
 
         if shortcut(.quickLook, matches: event) {
@@ -1194,7 +1031,7 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
         }
 
         if let index = visibleShortcutIndex(for: event) {
-            return pasteShortcut(at: index)
+            return isSearching || pasteShortcut(at: index)
         }
 
         if shortcut(.showActionsMenu, matches: event) {
@@ -1219,10 +1056,22 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
             return handleShortcutAction(.selectPreviousItem)
         }
 
+        if event.keyCode == 48, flags.subtracting(.shift).isEmpty {
+            return selectRelativeApplicationFilter(flags.contains(.shift) ? -1 : 1)
+        }
+        if flags == .command, event.keyCode == 8, searchField.selectedRange().length == 0, let item = selectedItem() {
+            controller.copyBackToPasteboard(item, mode: .formatted)
+            return true
+        }
+        if flags == .command, event.keyCode == 16, controller.configuration.shortcuts.binding(for: .quickLook).enabled {
+            return handleShortcutAction(.quickLook)
+        }
+        if editing { return false }
         return focusSearchAndHandleTextInput(event, flags: flags)
     }
 
     private func handleShortcutAction(_ shortcut: ClipboardShortcut) -> Bool {
+        if isSearching && shortcut != .selectNextApplication && shortcut != .selectPreviousApplication { return true }
         switch shortcut {
         case .quickLook:
             return toggleQuickLookPreview()
@@ -1248,12 +1097,6 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
     }
 
     private func focusSearchAndHandleTextInput(_ event: NSEvent, flags: NSEvent.ModifierFlags) -> Bool {
-        if event.keyCode == 51 {
-            guard !searchField.text.isEmpty else { return false }
-            window?.makeFirstResponder(searchField)
-            return searchField.handleTextInput(from: event)
-        }
-
         let commandFlags: NSEvent.ModifierFlags = [.command, .control, .option]
         guard flags.intersection(commandFlags).isEmpty else { return false }
         guard let characters = event.characters, !characters.isEmpty else { return false }
@@ -1349,19 +1192,6 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
         return true
     }
 
-    private func deleteSelectedItem() -> Bool {
-        flushPendingListRebuild()
-        let items = displayedItems
-        validateSelection(in: items)
-        guard let selectedItemID,
-              let item = items.first(where: { $0.id == selectedItemID }) else {
-            return false
-        }
-        controller.delete(item)
-        rebuildApplicationFilter()
-        return true
-    }
-
     private func pasteShortcut(at index: Int) -> Bool {
         flushPendingListRebuild()
         let items = visibleShortcutItems()
@@ -1386,6 +1216,7 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
         }
 
         selectItem(items[targetIndex].id, scrollToSelection: true)
+        if previewPanel?.isVisible == true { _ = showQuickLookPreview() }
         return true
     }
 
@@ -1452,7 +1283,7 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
                 return nil
             }
             let rowRect = row.convert(row.bounds, to: documentView)
-            guard rowRect.intersects(visibleRect) else { return nil }
+            guard rowRect.intersection(visibleRect).height >= rowRect.height * 0.5 else { return nil }
             return (row.currentItem, rowRect.minY)
         }
         return visibleItems
@@ -1506,7 +1337,7 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
     }
 
     private func closeQuickLookPreview() {
-        if let panel = QLPreviewPanel.shared(), panel.isVisible {
+        if QLPreviewPanel.sharedPreviewPanelExists(), let panel = QLPreviewPanel.shared(), panel.isVisible {
             panel.orderOut(nil)
         }
         previewPanel?.orderOut(nil)
@@ -1563,8 +1394,8 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
         return NSRect(origin: NSPoint(x: originX, y: originY), size: size)
     }
 
-    private func makePreviewContentView(for item: ClipboardHistoryItem, url: URL) -> NSView {
-        let root = LayerBackedView(backgroundColor: MacAssistantUI.Color.window, cornerRadius: 14)
+    func makePreviewContentView(for item: ClipboardHistoryItem, url: URL) -> NSView {
+        let root = LayerBackedView()
         let descriptor = ClipboardPreviewSupport.descriptor(
             for: item,
             previewURL: url,
@@ -1593,11 +1424,13 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
             stack.bottomAnchor.constraint(equalTo: root.bottomAnchor)
         ])
 
-        return root
+        let panel = MacGlassSurface(root, placement: .panel)
+        panel.translatesAutoresizingMaskIntoConstraints = true
+        return panel
     }
 
     private func makePreviewHeader(descriptor: ClipboardPreviewDescriptor) -> NSView {
-        let header = LayerBackedView(backgroundColor: NSColor.white.withAlphaComponent(0.68))
+        let header = LayerBackedView()
         header.heightAnchor.constraint(equalToConstant: 52).isActive = true
 
         let iconBackground = LayerBackedView(
@@ -1666,7 +1499,7 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
 
     private func makePreviewHeaderChip(_ text: String) -> NSView {
         let chip = LayerBackedView(
-            backgroundColor: NSColor.white.withAlphaComponent(0.52),
+            backgroundColor: MacAssistantUI.Color.card,
             cornerRadius: 7,
             borderColor: MacAssistantUI.Color.hairline,
             borderWidth: 1
@@ -2251,6 +2084,10 @@ private final class AppFilterButton: NSControl {
         self.titleText = title
         self.selected = selected
         super.init(frame: .zero)
+        setAccessibilityElement(true)
+        setAccessibilityLabel(title)
+        setAccessibilityRole(.button)
+        setAccessibilitySelected(selected)
         self.target = target
         self.action = action
         translatesAutoresizingMaskIntoConstraints = false
@@ -2275,6 +2112,7 @@ private final class AppFilterButton: NSControl {
     func setSelected(_ selected: Bool) {
         guard self.selected != selected else { return }
         self.selected = selected
+        setAccessibilitySelected(selected)
         needsDisplay = true
     }
 
@@ -2321,13 +2159,13 @@ private final class AppFilterButton: NSControl {
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
         if selected {
-            let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 5, yRadius: 5)
-            NSColor.white.setFill()
+            let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 12, yRadius: 12)
+            MacAssistantUI.Color.sidebarSelected.setFill()
             path.fill()
         }
         let attributes: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 11, weight: selected ? .semibold : .medium),
-            .foregroundColor: selected ? NSColor.labelColor : NSColor.secondaryLabelColor
+            .foregroundColor: selected ? MacAssistantUI.Color.accentText : NSColor.secondaryLabelColor
         ]
         let size = (titleText as NSString).size(withAttributes: attributes)
         titleText.draw(in: NSRect(x: (bounds.width - size.width) / 2, y: (bounds.height - size.height) / 2 - 0.5, width: size.width, height: size.height), withAttributes: attributes)
@@ -2340,20 +2178,24 @@ private final class ClipboardPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
 
+    func returnFocusToApplication() {
+        // Relinquish the nonactivating panel's keyboard focus without ending
+        // the pinned search session or capturing the generated paste event.
+        guard isKeyWindow else { return }
+        super.orderOut(nil)
+        orderFrontRegardless()
+    }
+
     override func orderOut(_ sender: Any?) {
         super.orderOut(sender)
         onOrderOut?()
     }
 
-    override func keyDown(with event: NSEvent) {
-        if onKeyDown?(event) == true {
-            return
-        }
-        if event.keyCode == 53 {
-            orderOut(nil)
-            return
-        }
-        super.keyDown(with: event)
+    // Handle only events AppKit delivers to this panel. A pinned panel must
+    // never capture keys intended for another application.
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, onKeyDown?(event) == true { return }
+        super.sendEvent(event)
     }
 }
 
@@ -2427,21 +2269,12 @@ private final class ClipboardShortcutBadgeView: NSView {
 
         let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
         let path = NSBezierPath(roundedRect: rect, xRadius: 5, yRadius: 5)
-        let fill = isSelected
-            ? NSColor.white.withAlphaComponent(0.20)
-            : NSColor.white.withAlphaComponent(0.74)
-        fill.setFill()
+        (isSelected ? MacAssistantUI.Color.blue.withAlphaComponent(0.13) : NSColor.labelColor.withAlphaComponent(0.055)).setFill()
         path.fill()
-
-        if !isSelected {
-            MacAssistantUI.Color.hairline.withAlphaComponent(0.70).setStroke()
-            path.lineWidth = 1
-            path.stroke()
-        }
 
         let attributes: [NSAttributedString.Key: Any] = [
             .font: font,
-            .foregroundColor: isSelected ? NSColor.white : NSColor.secondaryLabelColor
+            .foregroundColor: isSelected ? MacAssistantUI.Color.accentText : NSColor.secondaryLabelColor
         ]
         let textSize = (text as NSString).size(withAttributes: attributes)
         let textRect = NSRect(
@@ -2597,7 +2430,7 @@ private final class ClipboardHistoryRowView: NSView {
         translatesAutoresizingMaskIntoConstraints = false
         heightAnchor.constraint(equalToConstant: 66).isActive = true
         wantsLayer = true
-        layer?.cornerRadius = 9
+        layer?.cornerRadius = 14
         layer?.cornerCurve = .continuous
         toolTip = tooltipText()
 
@@ -2678,13 +2511,13 @@ private final class ClipboardHistoryRowView: NSView {
         textStack.translatesAutoresizingMaskIntoConstraints = false
 
         let title = NSTextField(labelWithString: Self.singleLineText(item.previewText, fallback: ""))
-        title.font = .systemFont(ofSize: 12, weight: .medium)
+        title.font = .systemFont(ofSize: 13, weight: .medium)
         configureSingleLineLabel(title, truncation: .byTruncatingTail)
         textStack.addArrangedSubview(title)
         titleLabel = title
 
         let detail = NSTextField(labelWithString: Self.singleLineText(detailText(), fallback: item.sourceApplicationName))
-        detail.font = .systemFont(ofSize: 10.5, weight: .regular)
+        detail.font = .systemFont(ofSize: 11, weight: .regular)
         configureSingleLineLabel(detail, truncation: .byTruncatingMiddle)
         textStack.addArrangedSubview(detail)
         detailLabel = detail
@@ -2703,7 +2536,7 @@ private final class ClipboardHistoryRowView: NSView {
             imageView.wantsLayer = true
             imageView.layer?.cornerRadius = 6
             imageView.layer?.masksToBounds = true
-            imageView.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.58).cgColor
+            imageView.layer?.backgroundColor = NSColor.systemGray.withAlphaComponent(0.12).cgColor
             imageView.translatesAutoresizingMaskIntoConstraints = false
             imageView.widthAnchor.constraint(equalToConstant: 54).isActive = true
             imageView.heightAnchor.constraint(equalToConstant: 38).isActive = true
@@ -2730,14 +2563,21 @@ private final class ClipboardHistoryRowView: NSView {
         label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     }
 
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateSelectionAppearance()
+    }
+
     private func updateSelectionAppearance() {
         let selected = isRowSelected
-        layer?.backgroundColor = selected ? MacAssistantUI.Color.blue.cgColor : NSColor.clear.cgColor
-        iconView?.layer?.backgroundColor = (selected ? NSColor.white.withAlphaComponent(0.18) : NSColor.white).cgColor
-        titleLabel?.textColor = selected ? .white : .labelColor
-        detailLabel?.textColor = selected ? NSColor.white.withAlphaComponent(0.78) : .secondaryLabelColor
-        timeLabel?.textColor = selected ? NSColor.white.withAlphaComponent(0.78) : .tertiaryLabelColor
-        favoriteIcon?.contentTintColor = selected ? NSColor.white.withAlphaComponent(0.90) : MacAssistantUI.Color.amber
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = selected ? MacAssistantUI.Color.sidebarSelected.cgColor : NSColor.clear.cgColor
+            iconView?.layer?.backgroundColor = NSColor.clear.cgColor
+        }
+        titleLabel?.textColor = .labelColor
+        detailLabel?.textColor = selected ? MacAssistantUI.Color.accentText : .secondaryLabelColor
+        timeLabel?.textColor = .secondaryLabelColor
+        favoriteIcon?.contentTintColor = MacAssistantUI.Color.amber
         shortcutBadge?.isSelected = selected
     }
 
@@ -2821,13 +2661,10 @@ private final class ClipboardHistoryRowView: NSView {
     }
 
     private func detailText() -> String {
-        if !item.metadata.detailText.isEmpty {
-            return item.metadata.detailText
-        }
-        if let firstType = item.metadata.pasteboardTypes.first {
-            return firstType
-        }
-        return item.sourceApplicationName
+        let type = item.metadata.contentType
+        let detail = item.metadata.detailText
+        let description = type == "文本" && detail.contains("纯文本") ? "纯文本" : (detail.isEmpty ? type : detail)
+        return [item.sourceApplicationName, description].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
     private func tooltipText() -> String {

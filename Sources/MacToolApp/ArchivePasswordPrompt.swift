@@ -31,7 +31,8 @@ enum ArchivePasswordPrompt {
             alert.addButton(withTitle: "继续")
             alert.addButton(withTitle: "取消")
 
-            _ = passwordField.becomeFirstResponder()
+            alert.window.initialFirstResponder = passwordField
+            alert.window.makeFirstResponder(passwordField)
             let response = alert.runModal()
             guard response == .alertFirstButtonReturn else {
                 return nil

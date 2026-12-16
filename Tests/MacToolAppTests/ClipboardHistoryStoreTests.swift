@@ -208,6 +208,20 @@ final class ClipboardHistoryStoreTests: XCTestCase {
             cryptoProvider: EphemeralClipboardCryptoProvider(keyData: Data(repeating: 0x3C, count: 32))
         )
         XCTAssertThrowsError(try reopened.loadHistory(maxHistoryCount: 20, retentionDays: 30))
+        XCTAssertThrowsError(try reopened.loadHistory(maxHistoryCount: 0, retentionDays: 30))
+        XCTAssertEqual(try fixture.store.loadHistory(maxHistoryCount: 20, retentionDays: 30).count, 1)
+    }
+
+    func testRetryOpensDatabaseAfterInitialDirectoryFailure() throws {
+        let root = try makeTemporaryDirectory()
+        let blocked = root.appendingPathComponent("Clipboard")
+        try Data("blocked".utf8).write(to: blocked)
+        let fixture = try makeStoreFixture(rootDirectory: root)
+        XCTAssertNotNil(fixture.store.initializationError)
+        try FileManager.default.removeItem(at: blocked)
+        try fixture.store.retryKeyAccess()
+        XCTAssertNil(fixture.store.initializationError)
+        XCTAssertTrue(try fixture.store.loadHistory(maxHistoryCount: 20, retentionDays: 30).isEmpty)
     }
 
     func testFailedDuplicateInsertKeepsOriginalBlobReadable() throws {

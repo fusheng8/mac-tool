@@ -62,17 +62,18 @@ final class ClipboardHistoryController {
     private let store: ProfileStore
     private let historyStore: ClipboardHistoryStore
     private let processingQueue = DispatchQueue(label: "com.fusheng.mac-tool.clipboard.processing", qos: .utility)
-    private let pasteboard = NSPasteboard.general
+    private let pasteboard: NSPasteboard
     private var timer: Timer?
     private var changeTracker: ClipboardChangeTracker
-    private var isWritingForPaste = false
+    private var monitoringGeneration = 0
     private var hasLoadedHistory = false
     private(set) var isLoadingHistory = false
     private var historyLoadCompletions: [() -> Void] = []
     private var hotKeyManager: GlobalHotKeyManager?
     private var targetApplication: NSRunningApplication?
+    private var lastExternalApp: NSRunningApplication?
+    private var wasPaused = false
     private var windowController: ClipboardHistoryWindowController?
-    private var searchGeneration = 0
     private var sourceAttributionTracker = ClipboardSourceAttributionTracker()
     private var applicationActivationObserver: NSObjectProtocol?
 
@@ -81,6 +82,13 @@ final class ClipboardHistoryController {
             windowController?.reload()
             NotificationCenter.default.post(name: .clipboardHistoryDidChange, object: self)
         }
+    }
+
+    var recordingStatus: String {
+        if !store.clipboard.enabled { return "记录已关闭" }
+        if historyStore.initializationError != nil { return "存储不可用" }
+        if store.clipboard.recordingPaused { return "已暂停记录" }
+        return "正在记录"
     }
 
     var configuration: ClipboardConfig {
@@ -94,16 +102,20 @@ final class ClipboardHistoryController {
         let storedTypes: [ClipboardStoredType]
     }
 
-    init(store: ProfileStore) {
+    init(store: ProfileStore, historyStore: ClipboardHistoryStore? = nil, pasteboard: NSPasteboard = .general) {
+        self.pasteboard = pasteboard
         self.store = store
         let qaCrypto: (any ClipboardCryptoProviding)? = ProcessInfo.processInfo.environment["MAC_TOOL_QA_EPHEMERAL_CRYPTO"] == "1"
             ? EphemeralClipboardCryptoProvider()
             : nil
-        self.historyStore = ClipboardHistoryStore(cryptoProvider: qaCrypto)
-        self.changeTracker = ClipboardChangeTracker(changeCount: NSPasteboard.general.changeCount)
+        self.historyStore = historyStore ?? ClipboardHistoryStore(cryptoProvider: qaCrypto)
+        self.changeTracker = ClipboardChangeTracker(changeCount: pasteboard.changeCount)
     }
 
     func start() {
+        stop()
+        let generation = monitoringGeneration
+        wasPaused = store.clipboard.recordingPaused
         guard store.backgroundTasksAllowed, store.clipboard.enabled else {
             hotKeyManager?.unregister()
             return
@@ -111,8 +123,7 @@ final class ClipboardHistoryController {
         configureHotKey()
         startSourceApplicationTracking()
         loadHistoryIfNeeded { [weak self] in
-            guard let self, self.store.clipboard.enabled else { return }
-            self.pruneExpiredHistory()
+            guard let self, self.monitoringGeneration == generation, self.store.backgroundTasksAllowed, self.store.clipboard.enabled else { return }
             self.synchronizePasteboardBaseline()
             self.scheduleClipboardTimer()
         }
@@ -129,6 +140,7 @@ final class ClipboardHistoryController {
     }
 
     func stop() {
+        monitoringGeneration &+= 1
         timer?.invalidate()
         timer = nil
         hotKeyManager?.unregister()
@@ -136,7 +148,11 @@ final class ClipboardHistoryController {
     }
 
     func updateConfiguration() {
-        let wasRecording = timer != nil
+        monitoringGeneration &+= 1
+        let generation = monitoringGeneration
+        windowController?.reload()
+        let wasRecording = timer != nil && !wasPaused
+        wasPaused = store.clipboard.recordingPaused
         hotKeyManager?.unregister()
         timer?.invalidate()
         timer = nil
@@ -147,9 +163,8 @@ final class ClipboardHistoryController {
         configureHotKey()
         startSourceApplicationTracking()
         loadHistoryIfNeeded { [weak self] in
-            guard let self, self.store.clipboard.enabled else { return }
-            self.pruneExpiredHistory()
-            self.trimHistoryToConfiguredLimit()
+            guard let self, self.monitoringGeneration == generation, self.store.backgroundTasksAllowed, self.store.clipboard.enabled else { return }
+            self.reloadHistoryFromStore()
             if !wasRecording {
                 self.synchronizePasteboardBaseline()
             }
@@ -165,48 +180,58 @@ final class ClipboardHistoryController {
         if let app = NSWorkspace.shared.frontmostApplication,
            app.bundleIdentifier != Bundle.main.bundleIdentifier {
             targetApplication = app
+        } else {
+            targetApplication = lastExternalApp
         }
         if windowController == nil {
             windowController = ClipboardHistoryWindowController(controller: self)
         }
         windowController?.showPanel()
-        loadHistoryIfNeeded { [weak self] in
-            self?.windowController?.reload()
-        }
+        loadHistoryIfNeeded()
     }
 
     func paste(_ item: ClipboardHistoryItem, mode: ClipboardPasteMode) {
-        isWritingForPaste = true
-        pasteboard.clearContents()
-        switch mode {
-        case .formatted:
-            pasteboard.writeObjects(pasteboardItems(for: item))
-        case .plainText:
-            pasteboard.setString(item.plainText, forType: .string)
+        guard writeToPasteboard(item, mode: mode) else { return }
+        let writtenChange = pasteboard.changeCount
+        if windowController?.window?.isVisible == true, let current = NSWorkspace.shared.frontmostApplication,
+           current.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            targetApplication = current
         }
-        changeTracker.reset(to: pasteboard.changeCount)
-
         windowController?.hideIfNeededAfterPaste()
-        let app = targetApplication
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-            app?.activate(options: [.activateIgnoringOtherApps])
+        guard pasteboard.name == .general, let app = targetApplication, !app.isTerminated else { return }
+        // A second copy or paste supersedes this pending keystroke.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+            guard let self, self.pasteboard.changeCount == writtenChange, !app.isTerminated else { return }
+            app.activate(options: [.activateIgnoringOtherApps])
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-                self.sendPasteShortcut()
-                self.isWritingForPaste = false
+                if app.isActive && self.pasteboard.changeCount == writtenChange { self.sendPasteShortcut() }
             }
         }
     }
 
     func copyBackToPasteboard(_ item: ClipboardHistoryItem, mode: ClipboardPasteMode) {
-        isWritingForPaste = true
-        pasteboard.clearContents()
-        if mode == .plainText {
-            pasteboard.setString(item.plainText, forType: .string)
-        } else {
-            pasteboard.writeObjects(pasteboardItems(for: item))
+        _ = writeToPasteboard(item, mode: mode)
+    }
+
+    private func writeToPasteboard(_ item: ClipboardHistoryItem, mode: ClipboardPasteMode) -> Bool {
+        // Resolve lazy blobs first. A stale record must not clear the user's current copy.
+        let objects: [NSPasteboardItem]
+        switch mode {
+        case .formatted:
+            objects = pasteboardItems(for: item)
+        case .plainText:
+            let text = NSPasteboardItem()
+            objects = !item.plainText.isEmpty && text.setString(item.plainText, forType: .string) ? [text] : []
         }
+        guard !objects.isEmpty, objects.allSatisfy({ !$0.types.isEmpty }) else {
+            if pasteboard.name == .general { NSSound.beep() }
+            return false
+        }
+        pasteboard.clearContents()
+        let success = pasteboard.writeObjects(objects)
         changeTracker.reset(to: pasteboard.changeCount)
-        isWritingForPaste = false
+        if !success { AppLogger.shared.error("未能写入剪贴板，已取消自动粘贴") }
+        return success
     }
 
     func delete(_ item: ClipboardHistoryItem) {
@@ -252,64 +277,39 @@ final class ClipboardHistoryController {
         }
     }
 
-    func searchHistoryAsync(
-        _ query: String,
-        applicationKey: String? = nil,
-        favoritesOnly: Bool = false,
-        limit: Int? = nil,
-        completion: @escaping ([ClipboardHistoryItem]) -> Void
-    ) {
-        searchGeneration += 1
-        let generation = searchGeneration
-        let resolvedLimit = limit ?? store.clipboard.maxHistoryCount
-        processingQueue.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-            guard let self, generation == self.searchGeneration else { return }
-            let result: [ClipboardHistoryItem]
-            do {
-                result = try self.historyStore.search(
-                    query,
-                    filter: ClipboardHistorySearchFilter(
-                        applicationKey: applicationKey,
-                        favoritesOnly: favoritesOnly
-                    ),
-                    limit: resolvedLimit
-                )
-            } catch {
-                AppLogger.shared.error("剪贴板后台搜索失败：\(error.localizedDescription)")
-                result = []
-            }
-            DispatchQueue.main.async { [weak self] in
-                guard let self, generation == self.searchGeneration else { return }
-                completion(result)
-            }
-        }
-    }
-
     var encryptionStatus: String { historyStore.encryptionStatus }
     var storageSize: Int64 { historyStore.storageSize() }
     var dataLocation: String { AppPaths.clipboardDirectory.path }
 
-    func retryEncryptionAccess() {
-        do {
-            try historyStore.retryKeyAccess()
-            hasLoadedHistory = false
-            loadHistoryIfNeeded()
-        } catch {
-            AppLogger.shared.error("重试访问剪贴板密钥失败：\(error.localizedDescription)")
-        }
-    }
-
-    func clearUndecryptableHistory() {
-        do {
-            try historyStore.clearUndecryptableHistory()
-            history = []
-        } catch {
-            AppLogger.shared.error("清空无法解密的历史失败：\(error.localizedDescription)")
+    func repairStorage(clearHistory: Bool, completion: @escaping (Error?) -> Void) {
+        let maxCount = store.clipboard.maxHistoryCount
+        let days = store.clipboard.retentionDays
+        processingQueue.async { [weak self] in
+            guard let self else { return }
+            let result = Result { () throws -> [ClipboardHistoryItem] in
+                if clearHistory {
+                    try self.historyStore.clearUndecryptableHistory()
+                    return []
+                }
+                try self.historyStore.retryKeyAccess()
+                return try self.historyStore.loadHistory(maxHistoryCount: maxCount, retentionDays: days)
+            }
+            DispatchQueue.main.async {
+                switch result {
+                case .success(let items):
+                    self.hasLoadedHistory = true
+                    self.history = items
+                    completion(nil)
+                case .failure(let error):
+                    AppLogger.shared.error("剪贴板存储操作失败：\(error.localizedDescription)")
+                    completion(error)
+                }
+            }
         }
     }
 
     func panelDidClose() {
-        historyStore.clearThumbnailCache()
+        processingQueue.async { [historyStore] in historyStore.clearThumbnailCache() }
     }
 
     func storedTypes(for item: ClipboardHistoryItem) -> [ClipboardStoredType] {
@@ -354,14 +354,6 @@ final class ClipboardHistoryController {
         }
     }
 
-    private func trimHistoryToConfiguredLimit() {
-        reloadHistoryFromStore()
-    }
-
-    private func pruneExpiredHistory() {
-        reloadHistoryFromStore()
-    }
-
     private func configureHotKey() {
         guard store.clipboard.hotKeyEnabled else {
             hotKeyManager?.unregister()
@@ -376,14 +368,13 @@ final class ClipboardHistoryController {
     }
 
     private func pollPasteboard(sourceApp: NSRunningApplication?) {
-        guard store.backgroundTasksAllowed, store.clipboard.enabled,
+        guard store.backgroundTasksAllowed, store.clipboard.enabled, historyStore.initializationError == nil,
               pasteboard.changeCount != changeTracker.lastChangeCount else { return }
         guard hasLoadedHistory else {
             loadHistoryIfNeeded()
             return
         }
         _ = changeTracker.consumeChange(pasteboard.changeCount)
-        guard !isWritingForPaste else { return }
         guard !store.clipboard.recordingPaused else { return }
         let resolvedSourceApp = sourceApp ?? NSWorkspace.shared.frontmostApplication
         guard shouldRecordClipboard(from: resolvedSourceApp),
@@ -482,6 +473,9 @@ final class ClipboardHistoryController {
             ?? NSWorkspace.shared.frontmostApplication
         let previousPID = sourceAttributionTracker.activate(activatedApplication?.processIdentifier)
         let previousApplication = previousPID.flatMap(NSRunningApplication.init(processIdentifier:))
+        if let previousApplication, previousApplication.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            lastExternalApp = previousApplication
+        }
         pollPasteboard(sourceApp: previousApplication)
     }
 
@@ -725,7 +719,7 @@ final class ClipboardHistoryController {
         }
     }
 
-    private func loadHistoryIfNeeded(completion: (() -> Void)? = nil) {
+    func loadHistoryIfNeeded(completion: (() -> Void)? = nil) {
         if hasLoadedHistory {
             completion?()
             return

@@ -202,8 +202,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let spotlightIndexer = SpotlightActionIndexer()
     private var didIndexSpotlightActions = false
     private var didStartDisplayRestoreWatchdog = false
-    private var progressWindowController: ContextMenuProgressWindowController?
-    private var compressionOptionsWindowController: ArchiveCompressionOptionsWindowController?
+    private var progressWindows: [UUID: ContextMenuProgressWindowController] = [:]
+    private var compressionWindows: [UUID: ArchiveCompressionOptionsWindowController] = [:]
     private var archiveWindows: [ArchiveBrowserWindowController] = []
     private var handledContextMenuRequestIDs: [String: Date] = [:]
     private var onboardingWindowController: OnboardingWindowController?
@@ -271,6 +271,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             recovery: recovery,
             statuses: statuses,
             clipboard: clipboard,
+            openArchive: { [weak self] in self?.openArchiveBrowser($0) },
+            compress: { [weak self] in self?.showCompressionOptions(urls: $0) },
             onOpenPortManagement: { [weak self] in
                 self?.indexSpotlightActionsIfNeeded()
             },
@@ -431,16 +433,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if url.host == "open",
            let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
            let page = components.queryItems?.first(where: { $0.name == "page" })?.value {
-            switch page {
-            case "displays":
-                menuBar.openDisplaySettings()
-            case "port-management":
-                indexSpotlightActionsIfNeeded()
-                menuBar.openPortManagement()
-            case "archive":
-                menuBar.openArchiveSettings()
-            default:
-                break
+            if let route = ControlCenterRoute.deepLink(page) {
+                menuBar.openSettings(page: route)
             }
             return
         }
@@ -591,21 +585,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
+        let taskID = UUID()
         let archiveCancellation = itemID.isArchiveAction ? ArchiveCancellationToken() : nil
         if itemID.isArchiveAction {
             showArchiveProgress(
-                title: itemID.title,
+                taskID: taskID, title: itemID.title,
                 detail: "准备处理 \(max(urls.count, 1)) 项",
                 cancellation: archiveCancellation
             )
         }
         let resultURL = archiveResultLocation(itemID: itemID, urls: urls)
 
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: .userInitiated).async { [self] in
             do {
                 let executor = ContextMenuActionExecutor(progressHandler: { [weak self] progress in
                     DispatchQueue.main.async {
-                        self?.updateArchiveProgress(progress)
+                        self?.updateArchiveProgress(progress, taskID: taskID)
                     }
                 }, archivePasswords: archivePasswords, archiveCancellation: archiveCancellation)
                 let targetApplication = self.store.contextMenu.item(for: itemID)?.targetApplication
@@ -616,7 +611,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 if itemID.isArchiveAction {
                     DispatchQueue.main.async { [weak self] in
-                        self?.showArchiveSuccess(itemID: itemID, count: urls.count, resultURL: resultURL)
+                        self?.showArchiveSuccess(taskID: taskID, itemID: itemID, count: urls.count, resultURL: resultURL)
                     }
                 }
             } catch {
@@ -626,7 +621,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 if itemID.isArchiveAction {
                     DispatchQueue.main.async { [weak self] in
-                        self?.showArchiveError(error)
+                        self?.progressWindows[taskID]?.showError(detail: error.localizedDescription)
                     }
                 } else {
                     NSSound.beep()
@@ -638,65 +633,68 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func showCompressionOptions(urls: [URL]) {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            let optionsID = UUID()
             let controller = ArchiveCompressionOptionsWindowController(
                 urls: urls,
                 config: self.store.archive,
                 completion: { [weak self] options in
-                    self?.compressionOptionsWindowController = nil
+                    self?.compressionWindows[optionsID] = nil
                     self?.performCustomCompression(urls: urls, options: options)
                 },
                 onCancel: { [weak self] in
-                    self?.compressionOptionsWindowController = nil
+                    self?.compressionWindows[optionsID] = nil
                 }
             )
-            self.compressionOptionsWindowController = controller
+            self.compressionWindows[optionsID] = controller
             controller.show()
         }
     }
 
     private func performCustomCompression(urls: [URL], options: ArchiveCompressionOptions) {
         let cancellation = ArchiveCancellationToken()
-        showArchiveProgress(title: "压缩", detail: "准备处理 \(max(urls.count, 1)) 项", cancellation: cancellation)
+        let taskID = UUID()
+        showArchiveProgress(taskID: taskID, title: "压缩", detail: "准备处理 \(max(urls.count, 1)) 项", cancellation: cancellation)
         let resultURL = urls.first?.deletingLastPathComponent()
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             do {
                 let executor = ArchiveActionExecutor(progressHandler: { [weak self] progress in
                     DispatchQueue.main.async {
-                        self?.updateArchiveProgress(progress)
+                        self?.updateArchiveProgress(progress, taskID: taskID)
                     }
                 }, cancellation: cancellation)
                 try executor.compress(urls: urls, options: options)
                 DispatchQueue.main.async { [weak self] in
-                    self?.showArchiveSuccess(title: "压缩", count: urls.count, resultURL: resultURL)
+                    self?.progressWindows[taskID]?.showSuccess(detail: "压缩已完成，共处理 \(urls.count) 项", resultURL: resultURL)
                 }
             } catch {
                 DispatchQueue.main.async { [weak self] in
-                    self?.showArchiveError(error)
+                    self?.progressWindows[taskID]?.showError(detail: error.localizedDescription)
                 }
             }
         }
     }
 
-    private func showArchiveProgress(title: String, detail: String, cancellation: ArchiveCancellationToken?) {
+    private func showArchiveProgress(taskID: UUID, title: String, detail: String, cancellation: ArchiveCancellationToken?) {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            let controller = self.progressWindowController ?? ContextMenuProgressWindowController()
-            self.progressWindowController = controller
+            let controller = ContextMenuProgressWindowController()
+            controller.window?.delegate = self
+            self.progressWindows[taskID] = controller
             controller.showRunning(title: title, detail: detail, onCancel: cancellation.map { token in
                 { token.cancel() }
             })
         }
     }
 
-    private func updateArchiveProgress(_ progress: ArchiveActionExecutor.Progress) {
+    private func updateArchiveProgress(_ progress: ArchiveActionExecutor.Progress, taskID: UUID) {
         let detail = progress.total > 1
             ? "\(progress.message)（\(progress.current)/\(progress.total)）"
             : progress.message
-        progressWindowController?.update(detail: detail, fractionCompleted: progress.fractionCompleted)
+        progressWindows[taskID]?.update(detail: detail, fractionCompleted: progress.fractionCompleted)
     }
 
-    private func showArchiveSuccess(itemID: ContextMenuItemID, count: Int, resultURL: URL?) {
-        progressWindowController?.showSuccess(
+    private func showArchiveSuccess(taskID: UUID, itemID: ContextMenuItemID, count: Int, resultURL: URL?) {
+        progressWindows[taskID]?.showSuccess(
             detail: "\(itemID.title) 已完成，共处理 \(max(count, 1)) 项",
             resultURL: resultURL,
             autoClose: itemID.isExtractionAction ? store.archive.autoCloseProgressWindowAfterExtraction : nil
@@ -706,17 +704,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func archiveSuccessMessage(itemID: ContextMenuItemID, count: Int, resultURL: URL?) -> String {
         let location = resultURL.map { "，位置：\($0.path)" } ?? ""
         return "共处理 \(max(count, 1)) 项\(location)"
-    }
-
-    private func showArchiveSuccess(title: String, count: Int, resultURL: URL?) {
-        progressWindowController?.showSuccess(
-            detail: "\(title) 已完成，共处理 \(max(count, 1)) 项",
-            resultURL: resultURL
-        )
-    }
-
-    private func showArchiveError(_ error: Error) {
-        progressWindowController?.showError(detail: error.localizedDescription)
     }
 
     private func archiveResultLocation(itemID: ContextMenuItemID, urls: [URL]) -> URL? {
@@ -816,7 +803,9 @@ private extension ContextMenuItemID {
 
 extension AppDelegate: NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
-        archiveWindows.removeAll { $0.window === notification.object as? NSWindow }
+        guard let window = notification.object as? NSWindow else { return }
+        archiveWindows.removeAll { $0.window === window }
+        progressWindows = progressWindows.filter { $0.value.window !== window }
     }
 }
 

@@ -1,17 +1,12 @@
 import AppKit
 import Foundation
 
-class ClipboardPreviewCard: NSView {
+class ClipboardPreviewCard: LayerBackedView {
     let contentView = NSView()
 
     init(title: String? = nil, symbolName: String? = nil, content: NSView? = nil) {
-        super.init(frame: .zero)
-        wantsLayer = true
-        layer?.backgroundColor = MacAssistantUI.Color.card.cgColor
-        layer?.cornerRadius = 10
-        layer?.cornerCurve = .continuous
-        layer?.borderColor = MacAssistantUI.Color.hairline.cgColor
-        layer?.borderWidth = 1
+        super.init(backgroundColor: MacAssistantUI.Color.card, cornerRadius: 10,
+                   borderColor: MacAssistantUI.Color.hairline, borderWidth: 1)
         layer?.masksToBounds = true
         translatesAutoresizingMaskIntoConstraints = false
 
@@ -58,7 +53,7 @@ class ClipboardPreviewCard: NSView {
     }
 
     static func emptyState(title: String, message: String, symbolName: String = "doc.text.magnifyingglass") -> NSView {
-        let view = LayerBackedView(backgroundColor: NSColor.white.withAlphaComponent(0.52), cornerRadius: 10, borderColor: MacAssistantUI.Color.hairline, borderWidth: 1)
+        let view = LayerBackedView(backgroundColor: MacAssistantUI.Color.field, cornerRadius: 10, borderColor: MacAssistantUI.Color.hairline, borderWidth: 1)
         let icon = NSImageView()
         icon.image = MacAssistantUI.symbol(symbolName, pointSize: 34, weight: .regular)
         icon.contentTintColor = MacAssistantUI.Color.mutedText
@@ -174,7 +169,7 @@ final class ClipboardPreviewTextView: ClipboardPreviewCard {
         scrollView.documentView = textView
 
         let well = LayerBackedView(
-            backgroundColor: NSColor.textBackgroundColor.withAlphaComponent(0.92),
+            backgroundColor: MacAssistantUI.Color.field,
             cornerRadius: 8,
             borderColor: MacAssistantUI.Color.hairline,
             borderWidth: 1
@@ -286,7 +281,7 @@ final class ClipboardPreviewTableView: ClipboardPreviewCard {
 
     private func setup() {
         let container = LayerBackedView(
-            backgroundColor: NSColor.white.withAlphaComponent(0.58),
+            backgroundColor: MacAssistantUI.Color.field,
             cornerRadius: 8,
             borderColor: MacAssistantUI.Color.hairline,
             borderWidth: 1
@@ -371,7 +366,7 @@ final class ClipboardPreviewTableView: ClipboardPreviewCard {
     }
 
     private func makeCell(_ text: String, isHeader: Bool) -> NSView {
-        let cell = LayerBackedView(backgroundColor: isHeader ? MacAssistantUI.Color.cardHover : NSColor.clear, borderColor: MacAssistantUI.Color.hairline.withAlphaComponent(0.55), borderWidth: 0.5)
+        let cell = LayerBackedView(backgroundColor: isHeader ? MacAssistantUI.Color.cardHover : NSColor.clear, borderColor: MacAssistantUI.Color.hairline, borderWidth: 0.5)
         let label = NSTextField(labelWithString: text)
         label.font = .systemFont(ofSize: 12, weight: isHeader ? .semibold : .regular)
         label.textColor = isHeader ? .labelColor : .secondaryLabelColor
@@ -631,7 +626,7 @@ final class ClipboardPreviewFileListView: ClipboardPreviewCard {
     }
 
     private func makeRow(for item: Item) -> NSView {
-        let row = LayerBackedView(backgroundColor: NSColor.white.withAlphaComponent(0.56), cornerRadius: 8, borderColor: MacAssistantUI.Color.hairline.withAlphaComponent(0.72), borderWidth: 1)
+        let row = LayerBackedView(backgroundColor: MacAssistantUI.Color.field, cornerRadius: 8, borderColor: MacAssistantUI.Color.hairline, borderWidth: 1)
         row.heightAnchor.constraint(equalToConstant: 56).isActive = true
 
         let iconView = NSImageView()
@@ -788,11 +783,11 @@ private final class ClipboardPreviewCheckerboardView: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        NSColor(calibratedWhite: 0.96, alpha: 1).setFill()
+        MacAssistantUI.Color.window.setFill()
         bounds.fill()
 
         let tileSize: CGFloat = 12
-        let alternate = NSColor(calibratedWhite: 0.88, alpha: 1)
+        let alternate = NSColor.labelColor.withAlphaComponent(0.08)
         var y: CGFloat = 0
         var row = 0
         while y < bounds.height {

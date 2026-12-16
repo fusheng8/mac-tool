@@ -169,8 +169,6 @@ final class PermissionGuideFlow {
                 height: size.height
             )
         } ?? fallbackFrame
-        content.frame = NSRect(origin: .zero, size: size)
-        content.autoresizingMask = [.width, .height]
 
         let panel = NSPanel(
             contentRect: startFrame,
@@ -184,11 +182,9 @@ final class PermissionGuideFlow {
         panel.hidesOnDeactivate = false
         panel.title = "授权 \(pane.title)"
         panel.isMovableByWindowBackground = true
-        panel.backgroundColor = MacAssistantUI.Color.window
-        panel.isOpaque = true
         self.panel = panel
-        panel.contentView = content
-        panel.setFrame(startFrame, display: true)
+        MacGlassSurface.installPanel(in: panel, content: content)
+        panel.setFrameOrigin(startFrame.origin)
         panel.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         NSLog("%@", "权限引导 showPanel 完成：\(pane.title)")
@@ -226,15 +222,9 @@ final class PermissionGuideFlow {
     }
 }
 
-private final class PermissionGuidePanelView: NSView {
+final class PermissionGuidePanelView: LayerBackedView {
     init(pane: PermissionGuidePane, appURL: URL) {
-        super.init(frame: .zero)
-        wantsLayer = true
-        layer?.backgroundColor = MacAssistantUI.Color.card.cgColor
-        layer?.cornerRadius = 12
-        layer?.cornerCurve = .continuous
-        layer?.borderColor = MacAssistantUI.Color.hairline.cgColor
-        layer?.borderWidth = 1
+        super.init(backgroundColor: .clear)
         translatesAutoresizingMaskIntoConstraints = false
 
         let iconWrap = LayerBackedView(
@@ -280,8 +270,6 @@ private final class PermissionGuidePanelView: NSView {
 
             closeButton.topAnchor.constraint(equalTo: topAnchor, constant: 12),
             closeButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
-            closeButton.widthAnchor.constraint(equalToConstant: 24),
-            closeButton.heightAnchor.constraint(equalToConstant: 24),
 
             iconWrap.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
             iconWrap.topAnchor.constraint(equalTo: topAnchor, constant: 18),
@@ -306,7 +294,7 @@ private final class PermissionGuidePanelView: NSView {
     }
 }
 
-private final class PermissionAppDragView: NSView, NSDraggingSource {
+private final class PermissionAppDragView: LayerBackedView, NSDraggingSource {
     private let appURL: URL
     private let appIconTile = LayerBackedView(
         backgroundColor: MacAssistantUI.Color.blue,
@@ -316,13 +304,8 @@ private final class PermissionAppDragView: NSView, NSDraggingSource {
 
     init(appURL: URL) {
         self.appURL = appURL
-        super.init(frame: .zero)
-        wantsLayer = true
-        layer?.backgroundColor = NSColor.white.withAlphaComponent(0.74).cgColor
-        layer?.cornerRadius = 10
-        layer?.cornerCurve = .continuous
-        layer?.borderColor = MacAssistantUI.Color.hairline.cgColor
-        layer?.borderWidth = 1
+        super.init(backgroundColor: MacAssistantUI.Color.card, cornerRadius: 10,
+                   borderColor: MacAssistantUI.Color.hairline, borderWidth: 1)
         translatesAutoresizingMaskIntoConstraints = false
 
         appIconTile.widthAnchor.constraint(equalToConstant: 46).isActive = true
