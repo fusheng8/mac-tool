@@ -2,17 +2,14 @@ import AppKit
 
 enum MacAssistantUI {
     enum Color {
-        static var window: NSColor {
-            dynamic(light: NSColor(white: 0.975, alpha: 1), dark: NSColor(white: 0.115, alpha: 1))
-        }
-        static var sidebar: NSColor {
-            dynamic(light: NSColor(white: 0.92, alpha: 1), dark: NSColor(white: 0.17, alpha: 1))
-        }
+        static var window: NSColor { graphite }
+        static var sidebar: NSColor { graphite }
         static var sidebarSelected: NSColor {
-            NSColor.controlAccentColor.withAlphaComponent(NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? 0.28 : 0.17)
+            MacAssistantUI.Color.accent.withAlphaComponent(NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? 0.28 : 0.17)
         }
         static var card: NSColor {
-            dynamic(light: .white, dark: NSColor(white: 0.165, alpha: 1))
+            dynamic(light: NSColor(srgbRed: 0.935, green: 0.943, blue: 0.96, alpha: 1),
+                    dark: NSColor(srgbRed: 0.185, green: 0.19, blue: 0.207, alpha: 1))
         }
         static var cardHover: NSColor {
             dynamic(light: NSColor(white: 0.945, alpha: 1), dark: NSColor(white: 0.215, alpha: 1))
@@ -27,17 +24,18 @@ enum MacAssistantUI {
             let alpha: CGFloat = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? 0.5 : 0.115
             return NSColor.labelColor.withAlphaComponent(alpha)
         }
-        static var field: NSColor { dynamic(light: .white, dark: NSColor(white: 0.205, alpha: 1)) }
+        static var field: NSColor { card }
         static var accentText: NSColor {
-            NSColor(name: nil) { appearance in
-                let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-                return NSColor.controlAccentColor.blended(withFraction: dark ? 0.44 : 0.36,
-                                                         of: dark ? .white : .black) ?? .labelColor
-            }
+            dynamic(light: NSColor(srgbRed: 0.015, green: 0.335, blue: 0.82, alpha: 1),
+                    dark: NSColor(srgbRed: 0.45, green: 0.74, blue: 1, alpha: 1))
         }
+        static var graphite: NSColor {
+            dynamic(light: NSColor(srgbRed: 0.981, green: 0.985, blue: 0.998, alpha: 1),
+                    dark: NSColor(srgbRed: 0.117, green: 0.12, blue: 0.134, alpha: 1))
+        }
+        static let accent = NSColor.systemBlue
         static let mutedText = NSColor.secondaryLabelColor
         static let subtleText = NSColor.tertiaryLabelColor
-        static let blue = NSColor.systemBlue
         static let amber = NSColor.systemOrange
         static let purple = NSColor.systemPurple
         static let green = NSColor.systemGreen
@@ -245,9 +243,11 @@ final class MacLoadingPlaceholderView: NSView {
     func showMessage(title: String, detail: String, loading: Bool) {
         titleLabel.stringValue = title
         detailLabel.stringValue = detail
+        let changed = isHidden || spinner.isHidden == loading
         spinner.isHidden = !loading
-        if loading { spinner.startAnimating() } else { spinner.stopAnimating() }
         isHidden = false
+        if loading { spinner.startAnimating() } else { spinner.stopAnimating() }
+        if changed { MacMotion.appear(self, y: 4) }
     }
 
     func startAnimating() {
@@ -293,63 +293,70 @@ final class MacLoadingPlaceholderView: NSView {
 }
 
 private final class MacLoadingSpinnerView: NSView {
-    private var timer: Timer?
-    private var phase = 0 {
-        didSet { needsDisplay = true }
-    }
+    private let dots = CALayer()
+    private var loading = false
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+        layer?.addSublayer(dots)
+        for _ in 0..<12 { dots.addSublayer(CALayer()) }
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(updateSpin),
+            name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
     }
 
-    required init?(coder: NSCoder) {
-        fatalError("未实现 init(coder:)")
-    }
+    required init?(coder: NSCoder) { nil }
 
-    deinit {
-        timer?.invalidate()
-    }
-
-    func startAnimating() {
-        guard timer == nil else { return }
-        let timer = Timer(timeInterval: 1.0 / 18.0, repeats: true) { [weak self] _ in
-            guard let self else { return }
-            self.phase = (self.phase + 1) % 12
-        }
-        self.timer = timer
-        RunLoop.main.add(timer, forMode: .common)
-    }
-
-    func stopAnimating() {
-        timer?.invalidate()
-        timer = nil
-        phase = 0
-    }
+    func startAnimating() { loading = true; updateSpin() }
+    func stopAnimating() { loading = false; updateSpin() }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window == nil {
-            stopAnimating()
+        NotificationCenter.default.removeObserver(self)
+        if let window {
+            NotificationCenter.default.addObserver(self, selector: #selector(updateSpin),
+                name: NSWindow.didChangeOcclusionStateNotification, object: window)
         }
+        updateSpin()
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        super.draw(dirtyRect)
+    override func viewDidHide() { super.viewDidHide(); dots.removeAnimation(forKey: "spin") }
+    override func viewDidUnhide() { super.viewDidUnhide(); updateSpin() }
+
+    @objc private func updateSpin() {
+        guard loading, MacMotion.enabled(in: self), window?.occlusionState.contains(.visible) == true else {
+            dots.removeAnimation(forKey: "spin")
+            return
+        }
+        guard dots.animation(forKey: "spin") == nil else { return }
+        let animation = CABasicAnimation(keyPath: "transform.rotation.z")
+        animation.fromValue = 0
+        animation.toValue = -2 * Double.pi
+        animation.repeatCount = .infinity
+        animation.duration = 0.84
+        dots.add(animation, forKey: "spin")
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsLayout = true
+    }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        dots.bounds = bounds
+        dots.position = NSPoint(x: bounds.midX, y: bounds.midY)
         let radius = min(bounds.width, bounds.height) / 2 - 4
-        let center = NSPoint(x: bounds.midX, y: bounds.midY)
-        for index in 0..<12 {
-            let progress = CGFloat((index - phase + 12) % 12) / 11
-            let alpha = 0.18 + (1 - progress) * 0.70
-            let angle = CGFloat(index) * (.pi * 2 / 12) - .pi / 2
-            let dotRadius: CGFloat = 2.0
-            let point = NSPoint(
-                x: center.x + cos(angle) * radius,
-                y: center.y + sin(angle) * radius
-            )
-            let rect = NSRect(x: point.x - dotRadius, y: point.y - dotRadius, width: dotRadius * 2, height: dotRadius * 2)
-            MacAssistantUI.Color.blue.withAlphaComponent(alpha).setFill()
-            NSBezierPath(ovalIn: rect).fill()
+        for (index, dot) in (dots.sublayers ?? []).enumerated() {
+            let angle = CGFloat(index) * .pi / 6
+            dot.bounds = NSRect(x: 0, y: 0, width: 4, height: 4)
+            dot.position = NSPoint(x: bounds.midX + cos(angle) * radius, y: bounds.midY + sin(angle) * radius)
+            dot.cornerRadius = 2
+            dot.backgroundColor = MacAssistantUI.Color.accent.withAlphaComponent(0.9 - CGFloat(index) * 0.065).cgColor
         }
     }
 }
@@ -387,8 +394,7 @@ final class MacSwitchControl: NSControl {
             super.keyDown(with: event)
             return
         }
-        state = state == .on ? .off : .on
-        sendAction(action, to: target)
+        _ = accessibilityPerformPress()
     }
 
     override var isEnabled: Bool {
@@ -403,9 +409,14 @@ final class MacSwitchControl: NSControl {
     }
 
     override func mouseDown(with event: NSEvent) {
-        guard isEnabled else { return }
+        _ = accessibilityPerformPress()
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        guard isEnabled else { return false }
         state = state == .on ? .off : .on
         sendAction(action, to: target)
+        return true
     }
 
     private func setup() {
@@ -439,7 +450,7 @@ final class MacSwitchControl: NSControl {
     private func updateLayers(animated: Bool) {
         let isOn = state == .on
         let enabledAlpha: CGFloat = isEnabled ? 1 : 0.45
-        let trackColor = (isOn ? MacAssistantUI.Color.green : NSColor.systemGray.withAlphaComponent(0.48))
+        let trackColor = (isOn ? MacAssistantUI.Color.accent : NSColor.systemGray.withAlphaComponent(0.48))
             .withAlphaComponent(enabledAlpha)
             .cgColor
         let knobSize = max(18, bounds.height - 4)
@@ -447,7 +458,8 @@ final class MacSwitchControl: NSControl {
         let knobFrame = CGRect(x: knobX, y: 2, width: knobSize, height: knobSize)
 
         CATransaction.begin()
-        CATransaction.setDisableActions(!animated || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+        CATransaction.setDisableActions(!animated || !MacMotion.enabled(in: self))
+        CATransaction.setAnimationTimingFunction(MacMotion.ease)
         CATransaction.setAnimationDuration(0.16)
         trackLayer.backgroundColor = trackColor
         thumbLayer.frame = knobFrame
@@ -465,7 +477,7 @@ final class MacCheckboxControl: NSControl {
         }
     }
 
-    var tintColor = NSColor.controlAccentColor {
+    var tintColor = MacAssistantUI.Color.accent {
         didSet { needsDisplay = true }
     }
 
@@ -513,6 +525,7 @@ final class MacCheckboxControl: NSControl {
     override func mouseDown(with event: NSEvent) {
         guard isEnabled else { return }
         isPressed = true
+        MacMotion.pulse(self, scale: bounds.width > 60 ? 0.975 : 0.92)
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -581,7 +594,7 @@ final class SidebarNavItem: NSControl {
     private func updateBackground() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             let background = selected ? MacAssistantUI.Color.sidebarSelected : NSColor.labelColor.withAlphaComponent(hovering ? 0.06 : 0)
-            layer?.backgroundColor = background.cgColor
+            MacMotion.highlight(layer, color: background.cgColor, animated: MacMotion.enabled(in: self))
         }
     }
 
@@ -595,7 +608,7 @@ final class SidebarNavItem: NSControl {
     }
 
     override func mouseDown(with event: NSEvent) {
-        sendAction(action, to: target)
+        _ = accessibilityPerformPress()
     }
 
     override var acceptsFirstResponder: Bool { isEnabled }
@@ -605,7 +618,12 @@ final class SidebarNavItem: NSControl {
             super.keyDown(with: event)
             return
         }
-        sendAction(action, to: target)
+        _ = accessibilityPerformPress()
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        guard isEnabled else { return false }
+        return sendAction(action, to: target)
     }
 
     func setSelected(_ selected: Bool, accentColor: NSColor) {
@@ -654,6 +672,14 @@ final class SidebarNavItem: NSControl {
 }
 
 final class MacSearchField: NSControl, NSTextInputClient {
+    func resetText() {
+        let handler = onChange
+        onChange = nil
+        text = ""
+        onChange = handler
+    }
+
+    var embedded = false { didSet { needsDisplay = true } }
     var showsSearchIcon = true { didSet { needsDisplay = true } }
     var isSecure = false { didSet { needsDisplay = true } }
     var placeholder = "" {
@@ -680,7 +706,7 @@ final class MacSearchField: NSControl, NSTextInputClient {
     private var selection: NSRange {
         NSRange(location: min(cursor, anchor), length: abs(cursor - anchor))
     }
-    private var inputFont: NSFont { .systemFont(ofSize: 13) }
+    private var inputFont: NSFont { .systemFont(ofSize: embedded ? 15 : 13) }
     private var canClear: Bool { showsSearchIcon && !text.isEmpty && !hasMarkedText() }
     private var clearRect: NSRect { NSRect(x: bounds.width - 26, y: 0, width: 26, height: bounds.height) }
     private var textArea: NSRect {
@@ -717,6 +743,7 @@ final class MacSearchField: NSControl, NSTextInputClient {
     }
 
     override func becomeFirstResponder() -> Bool {
+        if !isFocused { MacMotion.replaceContent(self, duration: 0.12) }
         isFocused = true
         startCaretBlink()
         needsDisplay = true
@@ -884,11 +911,13 @@ final class MacSearchField: NSControl, NSTextInputClient {
         let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
         let path = NSBezierPath(roundedRect: rect, xRadius: rect.height / 2, yRadius: rect.height / 2)
         let enabledAlpha: CGFloat = isEnabled ? 1 : 0.42
-        MacAssistantUI.Color.field.withAlphaComponent(0.70 * enabledAlpha).setFill()
-        path.fill()
-        (isFocused ? NSColor.controlAccentColor.withAlphaComponent(0.70) : MacAssistantUI.Color.separator).setStroke()
-        path.lineWidth = 1
-        path.stroke()
+        if !embedded {
+            MacAssistantUI.Color.field.withAlphaComponent(0.70 * enabledAlpha).setFill()
+            path.fill()
+            (isFocused ? MacAssistantUI.Color.accent.withAlphaComponent(0.70) : MacAssistantUI.Color.separator).setStroke()
+            path.lineWidth = 1
+            path.stroke()
+        }
 
         if showsSearchIcon, let icon = MacAssistantUI.symbol("magnifyingglass", pointSize: 13, weight: .medium) {
             let tintedIcon = NSImage(size: icon.size)
@@ -923,7 +952,7 @@ final class MacSearchField: NSControl, NSTextInputClient {
         }
         string.draw(at: NSPoint(x: textOrigin, y: floor(bounds.midY - string.size().height / 2)))
         if isFocused, showsCaret, selection.length == 0 || hasMarkedText() {
-            MacAssistantUI.Color.blue.setFill()
+            MacAssistantUI.Color.accent.setFill()
             caretRect().fill()
         }
         NSGraphicsContext.restoreGraphicsState()
@@ -1052,7 +1081,10 @@ final class MacIconButton: NSControl {
     }
 
     var symbolName: String {
-        didSet { needsDisplay = true }
+        didSet {
+            needsDisplay = true
+            if oldValue != symbolName { MacMotion.pulse(self, scale: 1.10) }
+        }
     }
     var tintColor = NSColor.secondaryLabelColor {
         didSet { needsDisplay = true }
@@ -1060,11 +1092,6 @@ final class MacIconButton: NSControl {
     var style: Style = .filled {
         didSet { needsDisplay = true }
     }
-    private var rotationAngle: CGFloat = 0
-    private var spinTimer: Timer?
-    private var spinStartTime: TimeInterval = 0
-    private var spinDuration: TimeInterval = 0.55
-    private var spinCompletion: (() -> Void)?
     private var trackingArea: NSTrackingArea?
     private var isHovered = false {
         didSet { needsDisplay = true }
@@ -1128,6 +1155,7 @@ final class MacIconButton: NSControl {
     override func mouseDown(with event: NSEvent) {
         guard isEnabled else { return }
         isPressed = true
+        MacMotion.pulse(self, scale: bounds.width > 60 ? 0.975 : 0.92)
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -1144,39 +1172,8 @@ final class MacIconButton: NSControl {
         }
     }
 
-    func spinOnce(duration: TimeInterval = 0.55, completion: (() -> Void)? = nil) {
-        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            completion?()
-            return
-        }
-        spinTimer?.invalidate()
-        spinDuration = duration
-        spinStartTime = Date.timeIntervalSinceReferenceDate
-        spinCompletion = completion
-        rotationAngle = 0
-
-        spinTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] timer in
-            guard let self else {
-                timer.invalidate()
-                return
-            }
-
-            let elapsed = Date.timeIntervalSinceReferenceDate - self.spinStartTime
-            let progress = min(1, elapsed / self.spinDuration)
-            let eased = 1 - pow(1 - progress, 3)
-            self.rotationAngle = CGFloat(eased * .pi * 2)
-            self.needsDisplay = true
-
-            if progress >= 1 {
-                timer.invalidate()
-                self.spinTimer = nil
-                self.rotationAngle = 0
-                self.needsDisplay = true
-                let completion = self.spinCompletion
-                self.spinCompletion = nil
-                completion?()
-            }
-        }
+    func spinOnce(duration: TimeInterval = 0.42) {
+        MacMotion.rotate(self, by: .pi * 2, duration: duration)
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -1185,27 +1182,22 @@ final class MacIconButton: NSControl {
         let chrome = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: bounds.height / 2, yRadius: bounds.height / 2)
         switch style {
         case .filled:
-            (isPressed ? MacAssistantUI.Color.blue.withAlphaComponent(0.13) : MacAssistantUI.Color.field.withAlphaComponent(0.78)).setFill()
+            (isPressed ? MacAssistantUI.Color.accent.withAlphaComponent(0.13) : MacAssistantUI.Color.field.withAlphaComponent(0.78)).setFill()
             chrome.fill()
             MacAssistantUI.Color.hairline.setStroke()
             chrome.lineWidth = 1
             chrome.stroke()
         case .subtle:
             if isPressed || isHovered {
-                (isPressed ? MacAssistantUI.Color.blue.withAlphaComponent(0.14) : NSColor.labelColor.withAlphaComponent(0.06)).setFill()
+                (isPressed ? MacAssistantUI.Color.accent.withAlphaComponent(0.14) : NSColor.labelColor.withAlphaComponent(0.06)).setFill()
                 chrome.fill()
             }
         }
 
-        let rect = NSRect(x: (bounds.width - 16) / 2, y: (bounds.height - 16) / 2, width: 16, height: 16)
-        NSGraphicsContext.saveGraphicsState()
-        let transform = NSAffineTransform()
-        transform.translateX(by: bounds.midX, yBy: bounds.midY)
-        transform.rotate(byRadians: rotationAngle)
-        transform.translateX(by: -bounds.midX, yBy: -bounds.midY)
-        transform.concat()
+        let scale = 17 / max(1, max(icon.size.width, icon.size.height))
+        let size = NSSize(width: icon.size.width * scale, height: icon.size.height * scale)
+        let rect = NSRect(x: bounds.midX - size.width / 2, y: bounds.midY - size.height / 2, width: size.width, height: size.height)
         drawTintedIcon(icon, in: rect, tint: tintColor, fraction: isEnabled ? 1 : 0.35)
-        NSGraphicsContext.restoreGraphicsState()
     }
 
     private func setup() {
@@ -1245,6 +1237,25 @@ final class MacIconButton: NSControl {
 }
 
 final class MacTextButton: NSControl {
+    private var feedbackToken = 0
+    private var showsCopyFeedback = false
+
+    func confirmCopy() {
+        feedbackToken &+= 1
+        let token = feedbackToken
+        showsCopyFeedback = true
+        setAccessibilityLabel("已复制")
+        MacMotion.replaceContent(self)
+        needsDisplay = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.15) { [weak self] in
+            guard let self, self.feedbackToken == token else { return }
+            self.showsCopyFeedback = false
+            self.setAccessibilityLabel(self.title)
+            MacMotion.replaceContent(self)
+            self.needsDisplay = true
+        }
+    }
+
     private var glassBacked = false
     private var hovered = false { didSet { needsDisplay = true } }
 
@@ -1261,6 +1272,8 @@ final class MacTextButton: NSControl {
 
     enum Role {
         case neutral
+        case plain
+        case link
         case primary
         case destructive
     }
@@ -1317,7 +1330,7 @@ final class MacTextButton: NSControl {
     }
 
     override var intrinsicContentSize: NSSize {
-        let font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        let font = NSFont.systemFont(ofSize: role == .plain || role == .link ? 14 : 12, weight: .medium)
         let textWidth = (title as NSString).size(withAttributes: [.font: font]).width
         let iconWidth: CGFloat = symbolName == nil ? 0 : 18
         return NSSize(width: max(64, ceil(textWidth + iconWidth + 24)), height: 30)
@@ -1335,6 +1348,7 @@ final class MacTextButton: NSControl {
     override func mouseDown(with event: NSEvent) {
         guard isEnabled else { return }
         isPressed = true
+        MacMotion.pulse(self, scale: bounds.width > 60 ? 0.975 : 0.92)
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -1353,32 +1367,35 @@ final class MacTextButton: NSControl {
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
-        let tint = roleTint
+        let title = showsCopyFeedback ? "已复制" : self.title
+        let symbolName = showsCopyFeedback ? "checkmark" : self.symbolName
+        let tint = showsCopyFeedback ? MacAssistantUI.Color.accentText : roleTint
         let enabledAlpha: CGFloat = isEnabled ? 1 : 0.42
         let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
         let path = NSBezierPath(roundedRect: rect, xRadius: rect.height / 2, yRadius: rect.height / 2)
 
         switch role {
-        case .neutral where glassBacked:
+        case .plain, .link,
+             .neutral where glassBacked:
             NSColor.labelColor.withAlphaComponent(isPressed ? 0.12 : (hovered && isEnabled ? 0.055 : 0)).setFill()
         case .neutral where hovered && isEnabled && !isPressed:
             MacAssistantUI.Color.cardHover.setFill()
         case .neutral:
             (isPressed ? tint.withAlphaComponent(0.12) : MacAssistantUI.Color.field.withAlphaComponent(0.84 * enabledAlpha)).setFill()
         case .primary:
-            NSColor.controlAccentColor.withAlphaComponent(isPressed ? 0.72 : enabledAlpha).setFill()
+            NSColor(srgbRed: 0.02, green: 0.39, blue: 0.93, alpha: (isPressed ? 0.72 : hovered ? 0.88 : 1) * enabledAlpha).setFill()
         case .destructive:
             (isPressed ? tint.withAlphaComponent(0.22) : tint.withAlphaComponent(0.11 * enabledAlpha)).setFill()
         }
         path.fill()
-        if !glassBacked && role != .primary {
+        if !glassBacked && role != .primary && role != .plain && role != .link {
             MacAssistantUI.Color.hairline.setStroke()
             path.lineWidth = 1
             path.stroke()
         }
 
-        let font = NSFont.systemFont(ofSize: 12, weight: .semibold)
-        let textColor = role == .primary ? NSColor.alternateSelectedControlTextColor : (isEnabled ? tint : .tertiaryLabelColor)
+        let font = NSFont.systemFont(ofSize: role == .plain || role == .link ? 14 : 12, weight: role == .primary ? .semibold : .medium)
+        let textColor = role == .primary ? NSColor.white : (isEnabled ? tint : .tertiaryLabelColor)
         let attributes: [NSAttributedString.Key: Any] = [
             .font: font,
             .foregroundColor: textColor
@@ -1409,6 +1426,8 @@ final class MacTextButton: NSControl {
 
     private var roleTint: NSColor {
         switch role {
+        case .plain: return .secondaryLabelColor
+        case .link: return MacAssistantUI.Color.accentText
         case .neutral:
             return NSColor.labelColor
         case .primary:
@@ -1448,7 +1467,12 @@ final class MacSegmentButton: NSControl {
         }
     }
 
-    init(title: String) {
+    var usesSlidingIndicator = false
+    private let compact: Bool
+    private var hovered = false { didSet { needsDisplay = true } }
+
+    init(title: String, compact: Bool = false) {
+        self.compact = compact
         self.title = title
         super.init(frame: .zero)
         setup()
@@ -1465,24 +1489,38 @@ final class MacSegmentButton: NSControl {
             super.keyDown(with: event)
             return
         }
-        sendAction(action, to: target)
+        _ = accessibilityPerformPress()
     }
 
     override func mouseDown(with event: NSEvent) {
-        sendAction(action, to: target)
+        _ = accessibilityPerformPress()
     }
+
+    override func accessibilityPerformPress() -> Bool {
+        isEnabled && sendAction(action, to: target)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach { removeTrackingArea($0) }
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.inVisibleRect, .activeInKeyWindow, .mouseEnteredAndExited], owner: self))
+    }
+
+    override func mouseEntered(with event: NSEvent) { hovered = true }
+    override func mouseExited(with event: NSEvent) { hovered = false }
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
-        if selected {
+        if (selected && !usesSlidingIndicator) || (!selected && hovered) {
             let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: bounds.height / 2, yRadius: bounds.height / 2)
-            MacAssistantUI.Color.field.setFill()
+            (selected ? MacAssistantUI.Color.sidebarSelected
+                : NSColor.labelColor.withAlphaComponent(0.06)).setFill()
             path.fill()
         }
 
         let attributes: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 12, weight: selected ? .semibold : .medium),
-            .foregroundColor: selected ? NSColor.labelColor : NSColor.secondaryLabelColor
+            .font: NSFont.systemFont(ofSize: compact ? 15 : 12, weight: selected ? .semibold : .medium),
+            .foregroundColor: selected ? MacAssistantUI.Color.accentText : compact ? NSColor.labelColor : NSColor.secondaryLabelColor
         ]
         let paragraphStyle = NSMutableParagraphStyle()
         paragraphStyle.alignment = .center
@@ -1497,8 +1535,10 @@ final class MacSegmentButton: NSControl {
 
     private func setup() {
         translatesAutoresizingMaskIntoConstraints = false
-        heightAnchor.constraint(equalToConstant: 28).isActive = true
-        widthAnchor.constraint(greaterThanOrEqualToConstant: 118).isActive = true
+        if !compact {
+            heightAnchor.constraint(equalToConstant: 28).isActive = true
+            widthAnchor.constraint(greaterThanOrEqualToConstant: 118).isActive = true
+        }
         focusRingType = .exterior
         setAccessibilityElement(true)
         setAccessibilityRole(.radioButton)
@@ -1550,8 +1590,7 @@ final class MacSelectControl: NSControl {
             super.keyDown(with: event)
             return
         }
-        guard !items.isEmpty else { return }
-        showMenu()
+        _ = accessibilityPerformPress()
     }
 
     func select(title: String) {
@@ -1561,8 +1600,13 @@ final class MacSelectControl: NSControl {
     }
 
     override func mouseDown(with event: NSEvent) {
-        guard isEnabled, !items.isEmpty else { return }
+        _ = accessibilityPerformPress()
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        guard isEnabled, !items.isEmpty, window != nil else { return false }
         showMenu()
+        return true
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -1623,17 +1667,28 @@ final class MacSelectControl: NSControl {
 
         let popover = NSPopover()
         popover.behavior = .transient
-        popover.animates = false
+        popover.animates = MacMotion.enabled(in: self)
         popover.contentViewController = controller
-        popover.contentSize = NSSize(width: max(bounds.width, 120), height: CGFloat(items.count * 30 + 8))
+        popover.contentSize = NSSize(width: max(bounds.width, 120), height: menuView.frame.height)
         self.popover = popover
         popover.show(relativeTo: bounds, of: self, preferredEdge: .maxY)
+        if let row = menuView.selectedRow { menuView.window?.makeFirstResponder(row) }
     }
 }
 
 private final class MacSelectMenuView: NSView {
+    private(set) weak var selectedRow: MacSelectMenuItemControl?
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = MacAssistantUI.Color.card.cgColor
+            layer?.borderColor = MacAssistantUI.Color.hairline.cgColor
+        }
+    }
+
     init(items: [String], selectedIndex: Int, onSelect: @escaping (Int) -> Void) {
-        super.init(frame: NSRect(x: 0, y: 0, width: 140, height: CGFloat(items.count * 30 + 8)))
+        super.init(frame: NSRect(x: 0, y: 0, width: 140, height: CGFloat(items.count * 30 + 6)))
         wantsLayer = true
         layer?.backgroundColor = MacAssistantUI.Color.card.cgColor
         layer?.cornerRadius = 8
@@ -1653,8 +1708,9 @@ private final class MacSelectMenuView: NSView {
             let row = MacSelectMenuItemControl(title: item, selected: index == selectedIndex) {
                 onSelect(index)
             }
+            if index == selectedIndex { selectedRow = row }
             stack.addArrangedSubview(row)
-            row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+            row.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -8).isActive = true
         }
 
         NSLayoutConstraint.activate([
@@ -1698,13 +1754,29 @@ private final class MacSelectMenuItemControl: NSControl {
 
     override var acceptsFirstResponder: Bool { true }
 
+    override func accessibilityPerformPress() -> Bool {
+        guard isEnabled else { return false }
+        onSelect()
+        return true
+    }
+
     override func keyDown(with event: NSEvent) {
-        if event.keyCode == 49 || event.keyCode == 36 || event.keyCode == 76 { onSelect() }
-        else { super.keyDown(with: event) }
+        switch event.keyCode {
+        case 49, 36, 76: _ = accessibilityPerformPress()
+        case 125, 126:
+            guard let stack = superview as? NSStackView,
+                  let index = stack.arrangedSubviews.firstIndex(of: self) else { return }
+            let next = index + (event.keyCode == 125 ? 1 : -1)
+            if stack.arrangedSubviews.indices.contains(next) {
+                window?.makeFirstResponder(stack.arrangedSubviews[next])
+            }
+        default: super.keyDown(with: event)
+        }
     }
 
     override func mouseDown(with event: NSEvent) {
         isPressed = true
+        MacMotion.pulse(self, scale: bounds.width > 60 ? 0.975 : 0.92)
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -1723,13 +1795,13 @@ private final class MacSelectMenuItemControl: NSControl {
         super.draw(dirtyRect)
         if selected || isPressed {
             let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: bounds.height / 2, yRadius: bounds.height / 2)
-            MacAssistantUI.Color.blue.withAlphaComponent(isPressed ? 0.15 : 0.10).setFill()
+            MacAssistantUI.Color.accent.withAlphaComponent(isPressed ? 0.15 : 0.10).setFill()
             path.fill()
         }
 
         let attributes: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 12, weight: selected ? .semibold : .medium),
-            .foregroundColor: selected ? MacAssistantUI.Color.blue : NSColor.labelColor
+            .foregroundColor: selected ? MacAssistantUI.Color.accent : NSColor.labelColor
         ]
         let textSize = (title as NSString).size(withAttributes: attributes)
         title.draw(
@@ -1740,7 +1812,7 @@ private final class MacSelectMenuItemControl: NSControl {
         if selected, let icon = MacAssistantUI.symbol("checkmark", pointSize: 11, weight: .bold) {
             let rect = NSRect(x: bounds.width - 20, y: floor((bounds.height - 12) / 2), width: 12, height: 12)
             icon.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1)
-            MacAssistantUI.Color.blue.setFill()
+            MacAssistantUI.Color.accent.setFill()
             rect.fill(using: .sourceAtop)
         }
     }
@@ -1766,7 +1838,17 @@ final class MacNumberControl: NSControl {
     private var showsCaret = false
     private var caretTimer: Timer?
 
-    override var acceptsFirstResponder: Bool { true }
+    override var acceptsFirstResponder: Bool { isEnabled }
+
+    override func accessibilityPerformIncrement() -> Bool { adjust(by: increment) }
+    override func accessibilityPerformDecrement() -> Bool { adjust(by: -increment) }
+
+    private func adjust(by delta: Int) -> Bool {
+        guard isEnabled else { return false }
+        let old = value
+        commit(value + delta)
+        return old != value
+    }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -1783,6 +1865,7 @@ final class MacNumberControl: NSControl {
     }
 
     override func becomeFirstResponder() -> Bool {
+        if !isFocused { MacMotion.replaceContent(self, duration: 0.12) }
         isFocused = true
         startCaretBlink()
         needsDisplay = true
@@ -1807,6 +1890,7 @@ final class MacNumberControl: NSControl {
     }
 
     override func mouseDown(with event: NSEvent) {
+        guard isEnabled else { return }
         window?.makeFirstResponder(self)
         let point = convert(event.locationInWindow, from: nil)
         if point.x > bounds.width - 22 {
@@ -1818,6 +1902,7 @@ final class MacNumberControl: NSControl {
     }
 
     override func keyDown(with event: NSEvent) {
+        guard isEnabled else { return }
         switch event.keyCode {
         case 51: draft = String((draft ?? "").dropLast())
         case 126: commit(value + increment)
@@ -1839,7 +1924,7 @@ final class MacNumberControl: NSControl {
         let path = NSBezierPath(roundedRect: rect, xRadius: bounds.height / 2, yRadius: bounds.height / 2)
         MacAssistantUI.Color.field.withAlphaComponent(0.85).setFill()
         path.fill()
-        (isFocused ? NSColor.controlAccentColor.withAlphaComponent(0.65) : MacAssistantUI.Color.hairline).setStroke()
+        (isFocused ? MacAssistantUI.Color.accent.withAlphaComponent(0.65) : MacAssistantUI.Color.hairline).setStroke()
         path.lineWidth = isFocused ? 1.5 : 1
         path.stroke()
 
@@ -1866,7 +1951,7 @@ final class MacNumberControl: NSControl {
             let caret = NSBezierPath()
             caret.move(to: NSPoint(x: caretX, y: textRect.minY + 2))
             caret.line(to: NSPoint(x: caretX, y: textRect.maxY - 2))
-            MacAssistantUI.Color.blue.setStroke()
+            MacAssistantUI.Color.accent.setStroke()
             caret.lineWidth = 1
             caret.stroke()
         }
@@ -1952,6 +2037,7 @@ final class MacSliderControl: NSControl {
         guard isEnabled else { return }
         window?.makeFirstResponder(self)
         isDragging = true
+        needsDisplay = true
         updateValue(with: event)
     }
 
@@ -1964,17 +2050,28 @@ final class MacSliderControl: NSControl {
         guard isDragging else { return }
         updateValue(with: event)
         isDragging = false
+        needsDisplay = true
+    }
+
+    override func accessibilityPerformIncrement() -> Bool { adjust(by: increment) }
+    override func accessibilityPerformDecrement() -> Bool { adjust(by: -increment) }
+
+    private func adjust(by delta: Double) -> Bool {
+        guard isEnabled else { return false }
+        let old = value
+        value += delta
+        guard old != value else { return false }
+        sendAction(action, to: target)
+        return true
     }
 
     override func keyDown(with event: NSEvent) {
         switch event.keyCode {
-        case 123, 125: value -= increment
-        case 124, 126: value += increment
+        case 123, 125: _ = accessibilityPerformDecrement()
+        case 124, 126: _ = accessibilityPerformIncrement()
         default:
             super.keyDown(with: event)
-            return
         }
-        sendAction(action, to: target)
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -1985,13 +2082,17 @@ final class MacSliderControl: NSControl {
         track.fill()
         let progress = maxValue == minValue ? 0 : CGFloat((value - minValue) / (maxValue - minValue))
         let fillRect = NSRect(x: trackRect.minX, y: trackRect.minY, width: trackRect.width * progress, height: trackRect.height)
-        MacAssistantUI.Color.blue.withAlphaComponent(isEnabled ? 0.9 : 0.35).setFill()
+        MacAssistantUI.Color.accent.withAlphaComponent(isEnabled ? 0.9 : 0.35).setFill()
         NSBezierPath(roundedRect: fillRect, xRadius: 2, yRadius: 2).fill()
         let knobCenter = NSPoint(x: trackRect.minX + trackRect.width * progress, y: bounds.midY)
         let knobRect = NSRect(x: knobCenter.x - 7, y: knobCenter.y - 7, width: 14, height: 14)
+        if isDragging {
+            MacAssistantUI.Color.accent.withAlphaComponent(0.16).setFill()
+            NSBezierPath(ovalIn: knobRect.insetBy(dx: -5, dy: -5)).fill()
+        }
         NSColor.white.withAlphaComponent(isEnabled ? 1 : 0.6).setFill()
         NSBezierPath(ovalIn: knobRect).fill()
-        MacAssistantUI.Color.blue.withAlphaComponent(isEnabled ? 0.85 : 0.35).setStroke()
+        MacAssistantUI.Color.accent.withAlphaComponent(isEnabled ? 0.85 : 0.35).setStroke()
         let outline = NSBezierPath(ovalIn: knobRect.insetBy(dx: 0.5, dy: 0.5))
         outline.lineWidth = 1
         outline.stroke()
@@ -2019,65 +2120,52 @@ final class MacSliderControl: NSControl {
 /// A single focusable target for a task, including its live status.
 final class MacActionTile: NSControl {
     private let detailLabel = MacAssistantUI.title("", size: 12, weight: .regular)
-    private var hovered = false { didSet { needsDisplay = true } }
+    private let arrow = NSImageView()
+    private var hovered = false {
+        didSet {
+            guard oldValue != hovered else { return }
+            needsDisplay = true
+            arrow.contentTintColor = hovered ? MacAssistantUI.Color.accentText : .secondaryLabelColor
+            if hovered { MacMotion.appear(arrow, x: -5, duration: 0.16) }
+        }
+    }
     private var pressed = false { didSet { needsDisplay = true } }
     private var tracking: NSTrackingArea?
     var onActivate: (() -> Void)?
+    var contextActions: (() -> NSMenu)?
+    override func menu(for event: NSEvent) -> NSMenu? { contextActions?() }
 
-    init(title: String, detail: String, symbol: String, tint: NSColor, compact: Bool) {
+    init(title: String, detail: String, symbol: String) {
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         setAccessibilityElement(true)
         setAccessibilityRole(.button)
         setAccessibilityLabel(title)
-        let badge = LayerBackedView(backgroundColor: tint.withAlphaComponent(0.12), cornerRadius: 10)
         let icon = NSImageView()
-        icon.image = MacAssistantUI.symbol(symbol, pointSize: 18)
-        icon.contentTintColor = tint
-        icon.translatesAutoresizingMaskIntoConstraints = false
-        badge.addSubview(icon)
-        let label = MacAssistantUI.title(title)
-        let arrow = NSImageView()
-        arrow.image = MacAssistantUI.symbol("chevron.right", pointSize: 11)
-        arrow.contentTintColor = .tertiaryLabelColor
-        arrow.translatesAutoresizingMaskIntoConstraints = false
-        for view in [badge, label, detailLabel, arrow] { addSubview(view) }
-        for field in [label, detailLabel] {
-            field.lineBreakMode = .byTruncatingTail
-            field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-            field.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        icon.image = MacAssistantUI.symbol(symbol, pointSize: 22, weight: .regular)
+        icon.contentTintColor = .labelColor
+        let label = MacAssistantUI.title(title, size: 18)
+        arrow.image = MacAssistantUI.symbol("chevron.right", pointSize: 14)
+        arrow.contentTintColor = .secondaryLabelColor
+        for view in [icon, label, detailLabel, arrow] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(view)
+            view.centerYAnchor.constraint(equalTo: centerYAnchor).isActive = true
         }
+        detailLabel.font = .systemFont(ofSize: 15)
+        detailLabel.lineBreakMode = .byTruncatingTail
         detailLabel.textColor = .secondaryLabelColor
+        detailLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         setDetail(detail)
         NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: compact ? 112 : 82),
-            badge.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
-            badge.widthAnchor.constraint(equalToConstant: compact ? 32 : 42),
-            badge.heightAnchor.constraint(equalTo: badge.widthAnchor),
-            icon.centerXAnchor.constraint(equalTo: badge.centerXAnchor),
-            icon.centerYAnchor.constraint(equalTo: badge.centerYAnchor),
-            arrow.widthAnchor.constraint(equalToConstant: 12),
-            arrow.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
-            arrow.centerYAnchor.constraint(equalTo: badge.centerYAnchor),
-            label.trailingAnchor.constraint(equalTo: compact ? trailingAnchor : arrow.leadingAnchor, constant: -12),
-            detailLabel.leadingAnchor.constraint(equalTo: label.leadingAnchor),
-            detailLabel.trailingAnchor.constraint(equalTo: label.trailingAnchor),
-            detailLabel.topAnchor.constraint(equalTo: label.bottomAnchor, constant: 4)
+            heightAnchor.constraint(equalToConstant: 74),
+            icon.centerXAnchor.constraint(equalTo: leadingAnchor, constant: 28),
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 62),
+            label.trailingAnchor.constraint(lessThanOrEqualTo: detailLabel.leadingAnchor, constant: -14),
+            detailLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 254),
+            detailLabel.trailingAnchor.constraint(lessThanOrEqualTo: arrow.leadingAnchor, constant: -14),
+            arrow.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -18)
         ])
-        if compact {
-            NSLayoutConstraint.activate([
-                badge.topAnchor.constraint(equalTo: topAnchor, constant: 14),
-                label.leadingAnchor.constraint(equalTo: badge.leadingAnchor),
-                label.topAnchor.constraint(equalTo: badge.bottomAnchor, constant: 12)
-            ])
-        } else {
-            label.font = .systemFont(ofSize: 16, weight: .semibold)
-            NSLayoutConstraint.activate([
-                badge.centerYAnchor.constraint(equalTo: centerYAnchor),
-                label.leadingAnchor.constraint(equalTo: badge.trailingAnchor, constant: 12),
-                label.bottomAnchor.constraint(equalTo: centerYAnchor)
-            ])
-        }
     }
 
     required init?(coder: NSCoder) { nil }
@@ -2099,7 +2187,10 @@ final class MacActionTile: NSControl {
         if [36, 49, 76].contains(event.keyCode) { _ = accessibilityPerformPress() }
         else { super.keyDown(with: event) }
     }
-    override func mouseDown(with event: NSEvent) { pressed = isEnabled }
+    override func mouseDown(with event: NSEvent) {
+        pressed = isEnabled
+        if pressed { MacMotion.pulse(arrow, scale: 0.84) }
+    }
     override func mouseUp(with event: NSEvent) {
         defer { pressed = false }
         if pressed && bounds.contains(convert(event.locationInWindow, from: nil)) {
@@ -2117,14 +2208,314 @@ final class MacActionTile: NSControl {
     override func mouseExited(with event: NSEvent) { hovered = false }
     override func draw(_ dirtyRect: NSRect) {
         let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 16, yRadius: 16)
-        let palette = MacAssistantUI.Color.self
-        (pressed ? palette.sidebarSelected : hovered ? palette.cardHover : palette.card).setFill()
-        path.fill()
-        (hovered ? palette.blue.withAlphaComponent(0.55) : palette.separator).setStroke()
-        path.stroke()
+        if pressed || hovered {
+            MacAssistantUI.Color.accent.withAlphaComponent(pressed ? 0.17 : 0.085).setFill()
+            path.fill()
+        }
     }
     override var focusRingMaskBounds: NSRect { bounds }
     override func drawFocusRingMask() {
         NSBezierPath(roundedRect: bounds, xRadius: 16, yRadius: 16).fill()
+    }
+}
+
+extension MacAssistantUI {
+    static func monogram(width: CGFloat, template: Bool = false) -> NSImage {
+        let size = NSSize(width: width, height: width * 0.55)
+        let image = NSImage(size: size, flipped: true) { _ in
+            let scale = width / 40
+            let ink = template ? NSColor.black : .labelColor
+            func stroke(_ points: [(CGFloat, CGFloat)], alpha: CGFloat = 1) {
+                let path = NSBezierPath()
+                path.lineWidth = 6.5 * scale
+                path.lineCapStyle = .round
+                path.lineJoinStyle = .round
+                for (x, y) in points {
+                    let p = NSPoint(x: x * scale, y: y * scale)
+                    if path.isEmpty { path.move(to: p) } else { path.line(to: p) }
+                }
+                ink.withAlphaComponent(alpha).setStroke()
+                path.stroke()
+            }
+            stroke([(11, 3.5), (19, 15)], alpha: 0.53)
+            stroke([(3.5, 18.5), (10, 4), (11, 3.5)])
+            stroke([(19, 15), (21, 15), (30, 4), (32.5, 3.5)])
+            stroke([(32.5, 3.5), (32, 15), (33.5, 18), (36.5, 18.5)], alpha: 0.87)
+            return true
+        }
+        image.isTemplate = template
+        return image
+    }
+}
+
+final class MacPillSelector: NSView {
+    private let indicator = CALayer()
+    private let buttons: [MacSegmentButton]
+    var onSelect: ((Int) -> Void)?
+    var selection = -1 {
+        didSet {
+            guard selection != oldValue else { return }
+            for button in buttons { button.selected = button.tag == selection }
+            positionIndicator(animated: buttons.indices.contains(oldValue))
+        }
+    }
+
+    private let grouped: Bool
+
+    init(_ titles: [String], grouped: Bool = true) {
+        self.grouped = grouped
+        buttons = titles.map { MacSegmentButton(title: $0, compact: true) }
+        super.init(frame: .zero)
+        wantsLayer = true
+        indicator.cornerCurve = .continuous
+        layer?.addSublayer(indicator)
+        let stack = NSStackView(views: buttons)
+        stack.wantsLayer = true
+        stack.distribution = .fillEqually
+        stack.spacing = grouped ? 0 : 8
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+        for (index, button) in buttons.enumerated() {
+            button.usesSlidingIndicator = true
+            button.tag = index
+            button.target = self
+            button.action = #selector(choose(_:))
+            button.heightAnchor.constraint(equalTo: stack.heightAnchor).isActive = true
+        }
+        NSLayoutConstraint.activate([
+            stack.leftAnchor.constraint(equalTo: leftAnchor, constant: 1),
+            stack.rightAnchor.constraint(equalTo: rightAnchor, constant: -1),
+            stack.topAnchor.constraint(equalTo: topAnchor, constant: 1),
+            stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -1)
+        ])
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func layout() {
+        super.layout()
+        positionIndicator(animated: false)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        positionIndicator(animated: false)
+    }
+
+    private func positionIndicator(animated: Bool) {
+        let previous = indicator.presentation()?.position ?? indicator.position
+        let visible = !indicator.isHidden && indicator.bounds.width > 0
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        guard buttons.indices.contains(selection), bounds.width > 2, bounds.height > 2 else {
+            indicator.isHidden = true
+            indicator.removeAllAnimations()
+            return
+        }
+        let gap: CGFloat = grouped ? 0 : 8
+        let width = (bounds.width - 2 - gap * CGFloat(buttons.count - 1)) / CGFloat(buttons.count)
+        let frame = NSRect(x: 1 + CGFloat(selection) * (width + gap), y: 1, width: width, height: bounds.height - 2)
+        let changed = indicator.frame != frame
+        indicator.frame = frame
+        indicator.isHidden = false
+        indicator.cornerRadius = frame.height / 2
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            indicator.backgroundColor = MacAssistantUI.Color.sidebarSelected.cgColor
+        }
+        if changed {
+            if animated && visible && MacMotion.enabled(in: self) {
+                MacMotion.move(indicator, from: previous)
+            } else {
+                indicator.removeAnimation(forKey: "mac.move")
+            }
+        }
+    }
+
+    @objc private func choose(_ sender: MacSegmentButton) { onSelect?(sender.tag) }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard grouped else { return }
+        NSColor.labelColor.withAlphaComponent(0.065).setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: bounds.height / 2, yRadius: bounds.height / 2).fill()
+    }
+}
+
+class MacClickableSurface: NSControl {
+    var activate: (() -> Void)?
+    private(set) var hovered = false { didSet { needsDisplay = true } }
+
+    override var acceptsFirstResponder: Bool { isEnabled }
+    override func accessibilityPerformPress() -> Bool {
+        guard isEnabled, let activate else { return false }
+        activate()
+        return true
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if [36, 49, 76].contains(event.keyCode) { _ = accessibilityPerformPress() }
+        else { super.keyDown(with: event) }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach { removeTrackingArea($0) }
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.inVisibleRect, .activeInKeyWindow, .mouseEnteredAndExited], owner: self))
+    }
+
+    override func mouseEntered(with event: NSEvent) { hovered = true }
+    override func mouseExited(with event: NSEvent) { hovered = false }
+    override func mouseDown(with event: NSEvent) {}
+    override func mouseUp(with event: NSEvent) {
+        if bounds.contains(convert(event.locationInWindow, from: nil)) { _ = accessibilityPerformPress() }
+    }
+}
+
+/// Resolve the row under the pointer, never a stale selection on empty space.
+final class MacActionTableView: NSTableView {
+    var rowMenu: ((Int) -> NSMenu?)?
+    var openRow: ((Int) -> Void)?
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let index = row(at: convert(event.locationInWindow, from: nil))
+        guard index >= 0 else { return nil }
+        selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
+        return rowMenu?(index)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if [36, 49, 76].contains(event.keyCode), selectedRow >= 0, let openRow {
+            if !event.isARepeat { openRow(selectedRow) }
+        } else { super.keyDown(with: event) }
+    }
+
+    override func validateProposedFirstResponder(_ responder: NSResponder, for event: NSEvent?) -> Bool {
+        if responder is NSControl && !(responder is NSTextField) { return true }
+        return super.validateProposedFirstResponder(responder, for: event)
+    }
+}
+
+private final class MacMenuAction: NSMenuItem {
+    private let handler: () -> Void
+
+    init(_ title: String, handler: @escaping () -> Void) {
+        self.handler = handler
+        super.init(title: title, action: #selector(performAction), keyEquivalent: "")
+        target = self
+    }
+
+    required init(coder: NSCoder) { fatalError("init(coder:) not supported") }
+    @objc private func performAction() { handler() }
+}
+
+extension NSMenu {
+    func addAction(_ title: String, _ handler: @escaping () -> Void) {
+        addItem(MacMenuAction(title, handler: handler))
+    }
+}
+
+final class MacActionOutlineView: NSOutlineView {
+    var selectionMenu: (() -> NSMenu?)?
+    var openSelection: (() -> Void)?
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let index = row(at: convert(event.locationInWindow, from: nil))
+        guard index >= 0 else { return nil }
+        if !selectedRowIndexes.contains(index) {
+            selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
+        }
+        return selectionMenu?()
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if [36, 76].contains(event.keyCode), selectedRowIndexes.count == 1, let openSelection {
+            if !event.isARepeat { openSelection() }
+        } else { super.keyDown(with: event) }
+    }
+}
+
+/// Determinate updates animate from the last presented width. Unknown lengths
+/// use a moving stripe only while the progress window is actually visible.
+final class MacProgressTrack: NSView {
+    private let fill = CALayer()
+    private(set) var fraction: Double?
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        translatesAutoresizingMaskIntoConstraints = false
+        heightAnchor.constraint(equalToConstant: 6).isActive = true
+        wantsLayer = true
+        layer?.cornerRadius = 3
+        layer?.masksToBounds = true
+        fill.anchorPoint = .zero
+        fill.cornerRadius = 3
+        layer?.addSublayer(fill)
+        setAccessibilityElement(true)
+        setAccessibilityRole(.progressIndicator)
+        setAccessibilityLabel("处理进度")
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(refresh),
+            name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        NotificationCenter.default.removeObserver(self)
+        if let window {
+            NotificationCenter.default.addObserver(self, selector: #selector(refresh),
+                name: NSWindow.didChangeOcclusionStateNotification, object: window)
+        }
+        refresh()
+    }
+
+    override func viewDidHide() { super.viewDidHide(); fill.removeAllAnimations() }
+    override func viewDidUnhide() { super.viewDidUnhide(); refresh() }
+    override func layout() { super.layout(); refresh() }
+    override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); refresh() }
+
+    func setProgress(_ value: Double?) {
+        let next = value.flatMap { $0.isFinite ? min(1, max(0, $0)) : nil }
+        guard fraction != next else { return }
+        let from = fraction == nil ? 0 : fill.presentation()?.bounds.width ?? fill.bounds.width
+        fraction = next
+        setAccessibilityValue(next.map { "\(Int($0 * 100))%" } ?? "正在处理")
+        refresh()
+        guard next != nil, MacMotion.enabled(in: self), from < fill.bounds.width else {
+            fill.removeAnimation(forKey: "advance")
+            return
+        }
+        let advance = CABasicAnimation(keyPath: "bounds.size.width")
+        advance.fromValue = from
+        advance.toValue = fill.bounds.width
+        advance.duration = 0.15
+        advance.timingFunction = MacMotion.ease
+        fill.add(advance, forKey: "advance")
+    }
+
+    @objc private func refresh() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = MacAssistantUI.Color.hairline.cgColor
+            fill.backgroundColor = MacAssistantUI.Color.accent.cgColor
+        }
+        let width = bounds.width * (fraction ?? 0.3)
+        fill.bounds = NSRect(x: 0, y: 0, width: width, height: bounds.height)
+        fill.position = .zero
+        guard fraction == nil, width > 0, MacMotion.enabled(in: self),
+              window?.occlusionState.contains(.visible) == true else {
+            fill.removeAnimation(forKey: "pending")
+            return
+        }
+        guard fill.animation(forKey: "pending") == nil else { return }
+        let stripe = CABasicAnimation(keyPath: "position.x")
+        stripe.fromValue = -width
+        stripe.toValue = bounds.width
+        stripe.repeatCount = .infinity
+        stripe.duration = 1.2
+        stripe.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        fill.add(stripe, forKey: "pending")
     }
 }

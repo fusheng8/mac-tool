@@ -1,7 +1,7 @@
 import AppKit
 import Foundation
 
-final class ApplicationUninstallerView: NSView {
+final class ApplicationUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
     private enum Filter: Int, CaseIterable {
         case all
         case removable
@@ -37,7 +37,6 @@ final class ApplicationUninstallerView: NSView {
     private var filteredApplications: [InstalledApplication] = []
     private var selectedApplicationIDs: Set<String> = []
     private var plansByApplicationID: [String: ApplicationUninstallPlan] = [:]
-    private var rowViewsByID: [String: ApplicationUninstallRowView] = [:]
     private var filter: Filter = .removable
     private var isLoading = false
     private var isPreviewing = false
@@ -59,7 +58,7 @@ final class ApplicationUninstallerView: NSView {
     private let cancelBatchButton = MacTextButton(title: "停止队列", symbolName: "stop.circle", role: .destructive)
     private let statusLabel = NSTextField(labelWithString: "")
     private let summaryLabel = NSTextField(labelWithString: "")
-    private let listStack = NSStackView()
+    private let table = MacActionTableView()
     private let emptyLabel = NSTextField(labelWithString: "")
     private let loadingPlaceholder = MacLoadingPlaceholderView(
         title: "正在扫描应用",
@@ -180,12 +179,7 @@ final class ApplicationUninstallerView: NSView {
     }
 
     private func listContainer() -> NSView {
-        let container = LayerBackedView(
-            backgroundColor: MacAssistantUI.Color.card,
-            cornerRadius: 14,
-            borderColor: MacAssistantUI.Color.hairline,
-            borderWidth: 1
-        )
+        let container = LayerBackedView(backgroundColor: MacAssistantUI.Color.card, cornerRadius: 18)
 
         let header = ApplicationUninstallListHeaderView()
         container.addSubview(header)
@@ -196,11 +190,19 @@ final class ApplicationUninstallerView: NSView {
         scrollView.drawsBackground = false
         scrollView.translatesAutoresizingMaskIntoConstraints = false
 
-        listStack.orientation = .vertical
-        listStack.alignment = .leading
-        listStack.spacing = 4
-        listStack.edgeInsets = NSEdgeInsets(top: 4, left: 4, bottom: 4, right: 4)
-        listStack.translatesAutoresizingMaskIntoConstraints = false
+        table.headerView = nil
+        table.backgroundColor = .clear
+        table.rowHeight = 68
+        table.intercellSpacing = NSSize(width: 0, height: 4)
+        table.selectionHighlightStyle = .none
+        table.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
+        let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("app"))
+        column.resizingMask = .autoresizingMask
+        table.addTableColumn(column)
+        table.dataSource = self
+        table.delegate = self
+        table.rowMenu = { [weak self] index in self?.menuForApp(at: index) }
+        table.openRow = { [weak self] index in self?.toggleApp(at: index) }
 
         emptyLabel.font = .systemFont(ofSize: 13, weight: .medium)
         emptyLabel.textColor = .secondaryLabelColor
@@ -208,13 +210,10 @@ final class ApplicationUninstallerView: NSView {
         emptyLabel.stringValue = "点击刷新扫描应用。"
         emptyLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        let document = MacFlippedView()
-        document.translatesAutoresizingMaskIntoConstraints = false
-        document.addSubview(listStack)
-        document.addSubview(emptyLabel)
-        document.addSubview(loadingPlaceholder)
-        scrollView.documentView = document
+        scrollView.documentView = table
         container.addSubview(scrollView)
+        container.addSubview(emptyLabel)
+        container.addSubview(loadingPlaceholder)
         loadingPlaceholder.isHidden = true
 
         NSLayoutConstraint.activate([
@@ -228,36 +227,20 @@ final class ApplicationUninstallerView: NSView {
             scrollView.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 4),
             scrollView.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -8),
 
-            document.leadingAnchor.constraint(equalTo: scrollView.contentView.leadingAnchor),
-            document.trailingAnchor.constraint(equalTo: scrollView.contentView.trailingAnchor),
-            document.topAnchor.constraint(equalTo: scrollView.contentView.topAnchor),
-            document.widthAnchor.constraint(equalTo: scrollView.contentView.widthAnchor),
-            document.heightAnchor.constraint(greaterThanOrEqualTo: scrollView.contentView.heightAnchor),
+            emptyLabel.leadingAnchor.constraint(equalTo: scrollView.leadingAnchor, constant: 24),
+            emptyLabel.trailingAnchor.constraint(equalTo: scrollView.trailingAnchor, constant: -24),
+            emptyLabel.centerYAnchor.constraint(equalTo: scrollView.centerYAnchor),
 
-            listStack.leadingAnchor.constraint(equalTo: document.leadingAnchor),
-            listStack.trailingAnchor.constraint(equalTo: document.trailingAnchor),
-            listStack.topAnchor.constraint(equalTo: document.topAnchor),
-            listStack.bottomAnchor.constraint(lessThanOrEqualTo: document.bottomAnchor),
-
-            emptyLabel.leadingAnchor.constraint(equalTo: document.leadingAnchor, constant: 24),
-            emptyLabel.trailingAnchor.constraint(equalTo: document.trailingAnchor, constant: -24),
-            emptyLabel.centerYAnchor.constraint(equalTo: document.centerYAnchor),
-
-            loadingPlaceholder.leadingAnchor.constraint(equalTo: document.leadingAnchor),
-            loadingPlaceholder.trailingAnchor.constraint(equalTo: document.trailingAnchor),
-            loadingPlaceholder.centerYAnchor.constraint(equalTo: document.centerYAnchor),
+            loadingPlaceholder.leadingAnchor.constraint(equalTo: scrollView.leadingAnchor),
+            loadingPlaceholder.trailingAnchor.constraint(equalTo: scrollView.trailingAnchor),
+            loadingPlaceholder.centerYAnchor.constraint(equalTo: scrollView.centerYAnchor),
             loadingPlaceholder.heightAnchor.constraint(equalToConstant: 190)
         ])
         return container
     }
 
     private func summaryPanel() -> NSView {
-        let panel = LayerBackedView(
-            backgroundColor: MacAssistantUI.Color.card,
-            cornerRadius: 14,
-            borderColor: MacAssistantUI.Color.hairline,
-            borderWidth: 1
-        )
+        let panel = LayerBackedView()
         panel.heightAnchor.constraint(equalToConstant: 76).isActive = true
 
         summaryLabel.font = .systemFont(ofSize: 13, weight: .semibold)
@@ -339,13 +322,13 @@ final class ApplicationUninstallerView: NSView {
             let apps = self.uninstaller.scanApplications()
             DispatchQueue.main.async { [self] in
                 self.isLoading = false
-                self.refreshButton.spinOnce { [weak self] in
-                    self?.updateActions()
-                }
+                self.refreshButton.spinOnce()
+                self.updateActions()
                 self.applications = apps
                 self.selectedApplicationIDs = self.selectedApplicationIDs.intersection(Set(apps.map(\.id)))
                 self.plansByApplicationID.removeAll()
                 self.applyFilter()
+                if let list = self.table.enclosingScrollView { MacMotion.appear(list, y: 5) }
             }
         }
     }
@@ -368,29 +351,59 @@ final class ApplicationUninstallerView: NSView {
         updateSummary()
     }
 
-    private func rebuildList() {
-        listStack.arrangedSubviews.forEach { view in
-            listStack.removeArrangedSubview(view)
-            view.removeFromSuperview()
-        }
-        rowViewsByID.removeAll()
+    func numberOfRows(in tableView: NSTableView) -> Int { filteredApplications.count }
 
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row index: Int) -> NSView? {
+        guard filteredApplications.indices.contains(index) else { return nil }
+        let app = filteredApplications[index]
+        let row = ApplicationUninstallRowView(application: app)
+        row.isChecked = selectedApplicationIDs.contains(app.id)
+        row.isEnabled = app.canUninstall && !isBusy
+        row.target = self
+        row.action = #selector(rowToggled(_:))
+        return row
+    }
+
+    private func toggleApp(at index: Int) {
+        guard filteredApplications.indices.contains(index), !isBusy, filteredApplications[index].canUninstall else { return }
+        let id = filteredApplications[index].id
+        if !selectedApplicationIDs.insert(id).inserted { selectedApplicationIDs.remove(id) }
+        table.reloadData(forRowIndexes: IndexSet(integer: index), columnIndexes: IndexSet(integer: 0))
+        updateSummary()
+    }
+
+    private func menuForApp(at index: Int) -> NSMenu? {
+        guard filteredApplications.indices.contains(index) else { return nil }
+        let app = filteredApplications[index]
+        let menu = NSMenu()
+        if app.canUninstall && !isBusy {
+            menu.addAction(selectedApplicationIDs.contains(app.id) ? "取消选择" : "选择应用") { [weak self] in
+                guard let self, let current = self.filteredApplications.firstIndex(where: { $0.id == app.id }) else { return }
+                self.toggleApp(at: current)
+            }
+        }
+        menu.addAction("在 Finder 中显示") { NSWorkspace.shared.activateFileViewerSelecting([app.path]) }
+        menu.addAction("复制应用路径") {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(app.path.path, forType: .string)
+        }
+        if !app.bundleID.isEmpty {
+            menu.addAction("复制 Bundle ID") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(app.bundleID, forType: .string)
+            }
+        }
+        return menu
+    }
+
+    private func rebuildList() {
+        table.reloadData()
         updateListLoadingState()
         emptyLabel.isHidden = isLoading || !filteredApplications.isEmpty
         if filteredApplications.isEmpty, !isLoading {
             emptyLabel.stringValue = applications.isEmpty ? "未扫描到应用。" : "没有符合当前筛选的应用。"
         }
 
-        for app in filteredApplications {
-            let row = ApplicationUninstallRowView(application: app)
-            row.isChecked = selectedApplicationIDs.contains(app.id)
-            row.isEnabled = app.canUninstall && !isBusy
-            row.target = self
-            row.action = #selector(rowToggled(_:))
-            listStack.addArrangedSubview(row)
-            row.widthAnchor.constraint(equalTo: listStack.widthAnchor).isActive = true
-            rowViewsByID[app.id] = row
-        }
         statusLabel.stringValue = statusText()
         updateActions()
     }
@@ -417,6 +430,7 @@ final class ApplicationUninstallerView: NSView {
 
     private func updateSummary() {
         let selectedApps = selectedApplications()
+        let oldSummary = summaryLabel.stringValue
         if selectedApps.isEmpty {
             summaryLabel.stringValue = "未选择应用"
         } else {
@@ -425,6 +439,7 @@ final class ApplicationUninstallerView: NSView {
             let scope = hidden > 0 ? "（含筛选外 \(hidden) 个）" : ""
             summaryLabel.stringValue = "已选 \(selectedApps.count) 个应用\(scope) · \(ByteCountFormatter.macToolString(from: totalSize))"
         }
+        if oldSummary != summaryLabel.stringValue { MacMotion.replaceContent(summaryLabel) }
         updateActions()
     }
 
@@ -440,8 +455,10 @@ final class ApplicationUninstallerView: NSView {
         historyButton.isEnabled = canInteract
         cancelBatchButton.isHidden = !isExecuting
         cancelBatchButton.isEnabled = isExecuting && !isCancellationRequested()
-        for app in filteredApplications {
-            rowViewsByID[app.id]?.isEnabled = app.canUninstall && canInteract
+        table.enumerateAvailableRowViews { [weak self] _, index in
+            guard let self, self.filteredApplications.indices.contains(index),
+                  let row = self.table.view(atColumn: 0, row: index, makeIfNecessary: false) as? ApplicationUninstallRowView else { return }
+            row.isEnabled = self.filteredApplications[index].canUninstall && canInteract
         }
     }
 
@@ -456,6 +473,7 @@ final class ApplicationUninstallerView: NSView {
         }
         filter = Filter(rawValue: filterSelect.selectedIndex) ?? .all
         applyFilter()
+        if let list = table.enclosingScrollView { MacMotion.appear(list, y: 4) }
     }
 
     @objc private func rowToggled(_ sender: ApplicationUninstallRowView) {
@@ -655,6 +673,7 @@ final class ApplicationUninstallerView: NSView {
         guard isExecuting else { return }
         setCancellationRequested(true)
         updateActions()
+        MacMotion.replaceContent(statusLabel)
         statusLabel.stringValue = "正在停止队列..."
         summaryLabel.stringValue = "当前应用处理结束后会停止后续卸载。"
     }
@@ -829,9 +848,16 @@ private final class ApplicationUninstallRowView: NSControl {
         fatalError("未实现 init(coder:)")
     }
 
-    override func mouseDown(with event: NSEvent) {
-        guard isEnabled else { return }
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard let hit = super.hitTest(point) else { return nil }
+        return hit === checkbox ? checkbox : self
+    }
+
+    override func mouseDown(with event: NSEvent) {}
+    override func mouseUp(with event: NSEvent) {
+        guard isEnabled, bounds.contains(convert(event.locationInWindow, from: nil)) else { return }
         isChecked.toggle()
+        MacMotion.pulse(checkbox, scale: 1.12)
         sendAction(action, to: target)
     }
 
@@ -840,14 +866,11 @@ private final class ApplicationUninstallRowView: NSControl {
         let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
         let path = NSBezierPath(roundedRect: rect, xRadius: 7, yRadius: 7)
         if selectedBackground {
-            MacAssistantUI.Color.blue.withAlphaComponent(isEnabled ? 0.08 : 0.035).setFill()
-        } else {
-            MacAssistantUI.Color.field.withAlphaComponent(isEnabled ? 0.38 : 0.18).setFill()
+            MacAssistantUI.Color.accent.withAlphaComponent(isEnabled ? 0.08 : 0.035).setFill()
+            path.fill()
         }
-        path.fill()
-        MacAssistantUI.Color.hairline.setStroke()
-        path.lineWidth = 1
-        path.stroke()
+        MacAssistantUI.Color.separator.setFill()
+        NSRect(x: 10, y: 0, width: max(0, bounds.width - 20), height: 1).fill()
     }
 
     private func setup(_ application: InstalledApplication) {
@@ -856,6 +879,7 @@ private final class ApplicationUninstallRowView: NSControl {
         heightAnchor.constraint(equalToConstant: 68).isActive = true
         isEnabled = application.canUninstall
 
+        checkbox.setAccessibilityLabel("选择 " + application.displayName)
         checkbox.target = self
         checkbox.action = #selector(checkboxChanged)
         checkbox.isEnabled = application.canUninstall
@@ -875,7 +899,7 @@ private final class ApplicationUninstallRowView: NSControl {
         let bundleLabel = text(application.bundleID, size: 12, weight: .medium, color: .labelColor)
         let pathLabel = text(application.path.path, size: 11, weight: .regular, color: .secondaryLabelColor)
 
-        let sourceLabel = badge(application.source == .homebrewCask ? "Homebrew" : "App", color: application.source == .homebrewCask ? MacAssistantUI.Color.amber : MacAssistantUI.Color.blue)
+        let sourceLabel = badge(application.source == .homebrewCask ? "Homebrew" : "App", color: application.source == .homebrewCask ? MacAssistantUI.Color.amber : MacAssistantUI.Color.accent)
         let sizeLabel = text(ByteCountFormatter.macToolString(from: application.sizeBytes), size: 12, weight: .semibold, color: .secondaryLabelColor)
         let adminLabel = badge(application.requiresAdmin ? "需授权" : "用户权限", color: application.requiresAdmin ? NSColor.systemRed : MacAssistantUI.Color.green)
 
@@ -1100,12 +1124,7 @@ final class ApplicationUninstallPlanWindowController: NSWindowController, NSWind
     }
 
     private func planSection(_ plan: ApplicationUninstallPlan) -> NSView {
-        let box = LayerBackedView(
-            backgroundColor: MacAssistantUI.Color.card,
-            cornerRadius: 14,
-            borderColor: MacAssistantUI.Color.hairline,
-            borderWidth: 1
-        )
+        let box = LayerBackedView()
 
         let title = MacAssistantUI.title(plan.application.displayName, size: 14, weight: .bold)
         let detail = MacAssistantUI.caption("\(plan.application.bundleID)  ·  \(plan.application.path.path)", size: 11)
@@ -1164,7 +1183,7 @@ final class ApplicationUninstallPlanWindowController: NSWindowController, NSWind
     private func groupLabel(_ text: String) -> NSTextField {
         let label = NSTextField(labelWithString: text)
         label.font = .systemFont(ofSize: 12, weight: .semibold)
-        label.textColor = MacAssistantUI.Color.blue
+        label.textColor = MacAssistantUI.Color.accent
         label.translatesAutoresizingMaskIntoConstraints = false
         return label
     }
@@ -1313,12 +1332,7 @@ final class ApplicationUninstallHistoryWindowController: NSWindowController {
     }
 
     private func historyRow(_ entry: ApplicationUninstallAuditEntry) -> NSView {
-        let box = LayerBackedView(
-            backgroundColor: MacAssistantUI.Color.card,
-            cornerRadius: 7,
-            borderColor: MacAssistantUI.Color.hairline,
-            borderWidth: 1
-        )
+        let box = LayerBackedView()
         let status = entry.status ?? "unknown"
         let statusLabel = NSTextField(labelWithString: status)
         statusLabel.font = .systemFont(ofSize: 11, weight: .bold)
@@ -1367,7 +1381,7 @@ final class ApplicationUninstallHistoryWindowController: NSWindowController {
             return NSColor.systemRed
         }
         if status.contains("dry-run") || status.contains("planned") {
-            return MacAssistantUI.Color.blue
+            return MacAssistantUI.Color.accent
         }
         if status.contains("trashed") || status.contains("ok") {
             return MacAssistantUI.Color.green

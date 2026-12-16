@@ -3,6 +3,130 @@ import XCTest
 @testable import MacToolApp
 
 final class InteractionTests: XCTestCase {
+    @MainActor
+    func testClipboardFitsChangedDisplayAndPreservesDraggedPosition() async {
+        let display = NSRect(x: -1600, y: 50, width: 1600, height: 900)
+        let initial = ClipboardHistoryWindowController.panelFrame(in: display)
+        XCTAssertEqual(initial.maxX, -36)
+        XCTAssertEqual(initial.maxY, display.maxY - 36)
+        let moved = initial.offsetBy(dx: -500, dy: -100)
+        XCTAssertEqual(ClipboardHistoryWindowController.panelFrame(in: display, preserving: moved), moved)
+        let smaller = NSRect(x: 70, y: 20, width: 800, height: 450)
+        let restored = ClipboardHistoryWindowController.panelFrame(in: smaller, preserving: moved)
+        XCTAssertTrue(smaller.contains(restored))
+        XCTAssertEqual(restored.height, 420)
+    }
+
+    @MainActor
+    func testSystemAccessibilityActionsRespectLimitsAndDisabledControls() async {
+        _ = NSApplication.shared
+        let toggle = MacSwitchControl()
+        XCTAssertTrue(toggle.accessibilityPerformPress())
+        XCTAssertEqual(toggle.state, .on)
+        toggle.isEnabled = false
+        XCTAssertFalse(toggle.accessibilityPerformPress())
+        toggle.keyDown(with: key(49))
+        XCTAssertEqual(toggle.state, .on)
+
+        let slider = MacSliderControl()
+        slider.maxValue = 2
+        slider.increment = 2
+        XCTAssertTrue(slider.accessibilityPerformIncrement())
+        XCTAssertFalse(slider.accessibilityPerformIncrement())
+        XCTAssertEqual(slider.value, 2)
+        slider.keyDown(with: key(123))
+        XCTAssertEqual(slider.value, 0)
+        slider.isEnabled = false
+        XCTAssertFalse(slider.accessibilityPerformIncrement())
+
+        let number = MacNumberControl()
+        var committed: [Int] = []
+        number.onChange = { committed.append($0) }
+        number.value = number.minValue
+        XCTAssertFalse(number.accessibilityPerformDecrement())
+        XCTAssertTrue(number.accessibilityPerformIncrement())
+        number.isEnabled = false
+        XCTAssertFalse(number.accessibilityPerformDecrement())
+        XCTAssertEqual(committed, [number.minValue + number.increment])
+    }
+
+    func testActivityHistoryBoundsAndGaps() {
+        var history = ActivityHistory()
+        let start = Date(timeIntervalSince1970: 100)
+        for i in 0...4200 {
+            history.append(ActivityPoint(time: start.addingTimeInterval(Double(i)), cpu: i == 4200 ? 99 : 10,
+                                        memory: 32, disk: nil, download: nil, upload: nil))
+        }
+        XCTAssertEqual(history.points.count, 3601)
+        let minute = history.plot(.cpu, seconds: 60, count: 20)
+        XCTAssertEqual(minute.bars.count, 20)
+        XCTAssertEqual(minute.peak, 99)
+        XCTAssertEqual(minute.average ?? 0, 699.0 / 61, accuracy: 0.001)
+        history.append(ActivityPoint(time: start.addingTimeInterval(4500), cpu: 50, memory: 32, disk: nil, download: nil, upload: nil))
+        let resumed = history.plot(.cpu, seconds: 60, count: 20)
+        XCTAssertEqual(resumed.bars.compactMap { $0 }.count, 1)
+        XCTAssertEqual(resumed.average, 50)
+        XCTAssertNil(history.plot(.network, seconds: 60, count: 20).peak)
+    }
+
+    func testProcessSamplingResetsAndThrottles() throws {
+        let sampler = ActiveProcessSampler()
+        XCTAssertTrue(try XCTUnwrap(sampler.sample(generation: 0, now: 0)).isEmpty)
+        XCTAssertNil(sampler.sample(generation: 0, now: 1))
+        let samples = try XCTUnwrap(sampler.sample(generation: 0, now: 6))
+        XCTAssertFalse(samples.isEmpty)
+        XCTAssertLessThanOrEqual(samples.count, 3)
+        XCTAssertEqual(samples.map(\.cpu), samples.map(\.cpu).sorted(by: >))
+        XCTAssertTrue(try XCTUnwrap(sampler.sample(generation: 1, now: 12)).isEmpty)
+    }
+
+    @MainActor
+    func testRapidMotionRetargetingAndProgress() async throws {
+        _ = NSApplication.shared
+        let window = NSPanel(contentRect: NSRect(x: -16000, y: -16000, width: 340, height: 110),
+                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        let view = try XCTUnwrap(window.contentView)
+        let selector = MacPillSelector(["概览", "端口", "工具", "活动"])
+        selector.frame = NSRect(x: 10, y: 60, width: 320, height: 34)
+        view.addSubview(selector)
+        selector.selection = 0
+        let track = MacProgressTrack()
+        view.addSubview(track)
+        NSLayoutConstraint.activate([
+            track.leadingAnchor.constraint(equalTo: selector.leadingAnchor),
+            track.widthAnchor.constraint(equalTo: selector.widthAnchor),
+            track.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -16)
+        ])
+        window.layoutIfNeeded()
+        window.orderBack(nil)
+        defer { window.orderOut(nil) }
+        let indicator = try XCTUnwrap(selector.layer?.sublayers?.first { $0.cornerRadius > 0 })
+        let original = indicator.frame
+        selector.selection = 3
+        XCTAssertGreaterThan(indicator.frame.minX, original.maxX)
+        if MacMotion.enabled(in: selector) { XCTAssertNotNil(indicator.animation(forKey: "mac.move")) }
+        selector.selection = 1
+        selector.selection = 0
+        XCTAssertEqual(indicator.frame, original)
+        MacMotion.appear(selector, x: 12)
+        MacMotion.appear(selector, x: -12)
+        MacMotion.pulse(selector)
+        MacMotion.rotate(selector, by: .pi / 2)
+        track.setProgress(0.6)
+        track.setProgress(1.2)
+        XCTAssertEqual(track.fraction, 1)
+        track.setProgress(-0.1)
+        XCTAssertEqual(track.fraction, 0)
+        try await Task.sleep(nanoseconds: 420_000_000)
+        XCTAssertEqual(selector.layer?.opacity, 1)
+        XCTAssertTrue(CATransform3DIsIdentity(try XCTUnwrap(selector.layer?.transform)))
+        XCTAssertNil(indicator.animation(forKey: "mac.move"))
+        XCTAssertTrue(descendants(of: selector).compactMap { $0 as? MacSegmentButton }.first?.selected == true)
+        XCTAssertEqual(indicator.frame, original)
+        selector.isHidden = true
+        XCTAssertFalse(MacMotion.enabled(in: selector))
+    }
+
     func testRoutes() {
         XCTAssertEqual(ControlCenterRoute.matches("屏幕 亮度"), [.displays])
         XCTAssertEqual(ControlCenterRoute.matches(" Pid "), [.ports])
@@ -110,8 +234,10 @@ final class InteractionTests: XCTestCase {
         XCTAssertEqual(pasteboard.string(forType: .string), "整理本周的产品反馈")
         field.text = "Safari"
         try await waitFor("匹配 4 条", in: window)
-        window.sendEvent(key(48))
+        window.sendEvent(key(48, .shift))
         try await waitFor("匹配 1 条", in: window)
+        window.sendEvent(key(48, .shift))
+        try await waitFor("匹配 0 条", in: window)
         window.sendEvent(key(48, .shift))
         try await waitFor("匹配 4 条", in: window)
         window.sendEvent(key(125))
@@ -133,6 +259,40 @@ final class InteractionTests: XCTestCase {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
         XCTFail("Missing label \(label)")
+    }
+
+    @MainActor
+    func testClipboardClickAndShortcuts() async throws {
+        let board = NSPasteboard.withUniqueName()
+        let (_, clipboard) = try await fixture(pasteboard: board)
+        let panel = ClipboardHistoryWindowController(controller: clipboard)
+        let window = try XCTUnwrap(panel.window)
+        panel.resetSearchSession()
+        window.layoutIfNeeded()
+        let root = try XCTUnwrap(window.contentView)
+        XCTAssertGreaterThan(root.bounds.height, root.bounds.width * 1.65)
+        let row = try XCTUnwrap(descendants(of: root).first { $0.accessibilityLabel()?.hasPrefix("https://example.org，") == true })
+        let point = row.convert(NSPoint(x: row.bounds.midX, y: row.bounds.midY), to: nil)
+        func mouse(_ type: NSEvent.EventType, at location: NSPoint) -> NSEvent {
+            NSEvent.mouseEvent(with: type, location: location, modifierFlags: [], timestamp: 1,
+                               windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+        }
+        row.mouseDown(with: mouse(.leftMouseDown, at: point))
+        row.mouseUp(with: mouse(.leftMouseUp, at: .zero))
+        XCTAssertNil(board.string(forType: .string))
+        row.mouseDown(with: mouse(.leftMouseDown, at: point))
+        row.mouseUp(with: mouse(.leftMouseUp, at: point))
+        XCTAssertEqual(board.string(forType: .string), "https://example.org")
+        XCTAssertTrue(window.performKeyEquivalent(with: key(8, .command, "c")))
+        XCTAssertEqual(board.string(forType: .string), "https://example.org")
+        window.sendEvent(key(18, .command, "1"))
+        XCTAssertEqual(board.string(forType: .string), "整理本周的产品反馈")
+        window.sendEvent(key(125))
+        let button = try XCTUnwrap(descendants(of: root).compactMap { $0 as? MacTextButton }.first { $0.title.hasPrefix("粘贴") })
+        XCTAssertTrue(button.accessibilityPerformPress())
+        XCTAssertEqual(board.string(forType: .string), "https://example.org")
+        window.sendEvent(key(28, .command, "8"))
+        XCTAssertEqual(board.string(forType: .string), "更多文档")
     }
 
     @MainActor
@@ -176,6 +336,45 @@ final class InteractionTests: XCTestCase {
     private func labels(_ view: NSView) -> [String] {
         if let label = view as? NSTextField { return [label.stringValue] }
         return view.subviews.flatMap(labels)
+    }
+
+    @MainActor
+    func testPortExpansionAndFilter() async throws {
+        struct Runner: PortCommandRunning {
+            func run(executableURL: URL, arguments: [String], timeout: TimeInterval, outputLimit: Int) throws -> PortCommandOutput {
+                let ports = arguments.contains("-iUDP") ? [9090] : [3000, 5432, 6379, 8080]
+                let proto = arguments.contains("-iUDP") ? "UDP" : "TCP"
+                let result = ports.map { "p\(100000 + $0)\ncService-\($0)\nLuser\nP\(proto)\nn127.0.0.1:\($0)\n" }.joined()
+                return PortCommandOutput(exitCode: 0, stdout: Data(result.utf8), stderr: Data())
+            }
+        }
+        _ = NSApplication.shared
+        let view = PortManagementView(manager: PortManager(commandRunner: Runner()))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 974, height: 510),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = view
+        let actions = view.pageActions
+        window.layoutIfNeeded()
+        view.refresh()
+        let table = try XCTUnwrap(descendants(of: view).compactMap { $0 as? MacActionTableView }.first)
+        for _ in 0..<100 where table.numberOfRows != 5 { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertEqual(table.numberOfRows, 5)
+        guard table.numberOfRows == 5 else { return }
+        XCTAssertTrue(labels(actions).contains("5/5 个监听端口"))
+        XCTAssertTrue(try XCTUnwrap(table.rowMenu?(0)).items.contains { $0.title == "复制监听地址" })
+        view.toggleExpansion(at: 0)
+        window.layoutIfNeeded()
+        XCTAssertGreaterThan(table.rect(ofRow: 0).height, table.rect(ofRow: 1).height)
+        let button = try XCTUnwrap(descendants(of: table).compactMap { $0 as? MacTextButton }.first { $0.title == "复制地址" })
+        let point = button.convert(NSPoint(x: button.bounds.midX, y: button.bounds.midY), to: view.superview)
+        XCTAssertTrue(view.hitTest(point) === button, "Unexpected hit: \(String(describing: view.hitTest(point)))")
+        try capture(window, "ports-expanded")
+        view.toggleExpansion(at: 1)
+        XCTAssertLessThan(table.rect(ofRow: 0).height, table.rect(ofRow: 1).height)
+        view.find(port: 6379)
+        XCTAssertEqual(table.numberOfRows, 1)
+        XCTAssertLessThan(table.rect(ofRow: 0).height, 70)
+        XCTAssertNil(window.attachedSheet)
     }
 
     @MainActor
@@ -227,7 +426,29 @@ final class InteractionTests: XCTestCase {
         XCTAssertFalse(sidebar.isHiddenOrHasHiddenAncestor)
         XCTAssertTrue(window.firstResponder === sidebar)
         sidebar.text = "8080"
-        XCTAssertTrue(labels(window.contentView!).contains("剪贴板历史"))
+        let overview = try XCTUnwrap(descendants(of: window.contentView!).compactMap { $0 as? MacOverviewView }.first)
+        XCTAssertFalse(overview.isHidden)
+        let sample = SystemInfoProvider.snapshot()
+        var busy: UInt64 = 0
+        for i in 0...90 {
+            let cpu = 25 + Int((sin(Double(i) / 6) + 1) * 14) + i % 7
+            busy += UInt64(cpu)
+            let ticks = UInt64((i + 1) * 100)
+            let point = SystemInfoSnapshot(generatedAt: Date(timeIntervalSince1970: 1_800_000_000 + Double(i)),
+                computerName: "Mac", hostName: "Mac", modelIdentifier: sample.modelIdentifier, cpuBrand: sample.cpuBrand,
+                architecture: sample.architecture, processorCount: 10, activeProcessorCount: 10,
+                operatingSystem: sample.operatingSystem, kernelVersion: "", uptimeSeconds: 280000 + Double(i),
+                physicalMemoryBytes: sample.physicalMemoryBytes, loadAverage: [], memory: sample.memory, disk: sample.disk,
+                processorTicks: SystemProcessorTicks(user: busy, system: 0, idle: ticks - busy, nice: 0),
+                productName: "MacBook Pro", battery: 82, interfaces: ["en0": InterfaceCounters(
+                    received: ticks * 80000 + UInt64(cpu * 400000), sent: ticks * 10000 + UInt64(cpu * 70000))])
+            overview.update(point)
+        }
+        overview.updateProcesses([
+            ActiveProcess(pid: 2147483647, name: "Safari", cpu: 8.4, memory: 1374389535),
+            ActiveProcess(pid: 2147483646, name: "Docker", cpu: 6.1, memory: 2534030704),
+            ActiveProcess(pid: 2147483645, name: "Terminal", cpu: 2.7, memory: 677380096)
+        ])
         sidebar.keyDown(with: key(36))
         XCTAssertEqual((window.firstResponder as? MacSearchField)?.text, ":8080")
         XCTAssertTrue(sidebar.text.isEmpty)
@@ -240,11 +461,10 @@ final class InteractionTests: XCTestCase {
             window.setContentSize(window.minSize)
             window.layoutIfNeeded()
             let views = descendants(of: window.contentView!)
-            if route == .overview {
+            if route == .tools {
                 let tiles = views.compactMap { $0 as? MacActionTile }
                 XCTAssertEqual(tiles.count, 6)
-                XCTAssertEqual(tiles.filter { $0.bounds.width > 300 }.count, 2)
-                XCTAssertTrue(tiles.allSatisfy { $0.bounds.width >= 150 })
+                XCTAssertTrue(tiles.allSatisfy { $0.bounds.width >= 800 })
             }
             if route == .ports {
                 let table = try XCTUnwrap(views.compactMap { $0 as? NSTableView }.first)

@@ -17,6 +17,8 @@ final class HotKeyRecorderView: NSView {
     private var hotKey: HotKeyConfig
     private var isRecording = false {
         didSet {
+            guard isRecording != oldValue else { return }
+            MacMotion.replaceContent(self)
             label.stringValue = isRecording ? "输入快捷键..." : hotKey.displayText
             resolveColors()
         }
@@ -61,6 +63,7 @@ final class HotKeyRecorderView: NSView {
         }
         let modifiers = HotKeyFormatter.carbonModifiers(from: event.modifierFlags)
         guard modifiers != 0 || allowsModifierless else {
+            MacMotion.invalidInput(label)
             NSSound.beep()
             return
         }
@@ -90,8 +93,8 @@ final class HotKeyRecorderView: NSView {
 
     private func resolveColors() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = MacAssistantUI.Color.field.cgColor
-            layer?.borderColor = (isRecording ? NSColor.controlAccentColor : MacAssistantUI.Color.hairline).cgColor
+            layer?.backgroundColor = (isRecording ? MacAssistantUI.Color.sidebarSelected : MacAssistantUI.Color.field).cgColor
+            layer?.borderColor = (isRecording ? MacAssistantUI.Color.accent : MacAssistantUI.Color.hairline).cgColor
         }
     }
 

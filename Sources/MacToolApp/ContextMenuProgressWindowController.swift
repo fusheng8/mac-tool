@@ -4,7 +4,7 @@ final class ContextMenuProgressWindowController: NSWindowController {
     private let iconView = NSImageView()
     private let titleLabel = NSTextField(labelWithString: "")
     private let detailLabel = NSTextField(wrappingLabelWithString: "")
-    private let progressIndicator = NSProgressIndicator()
+    private let progressIndicator = MacProgressTrack()
     private let closeButton = MacTextButton(title: "关闭")
     private let cancelButton = MacTextButton(title: "取消")
     private let revealButton = MacTextButton(title: "在 Finder 中显示")
@@ -38,12 +38,11 @@ final class ContextMenuProgressWindowController: NSWindowController {
     func showRunning(title: String, detail: String, onCancel: (() -> Void)? = nil) {
         closeWorkItem?.cancel()
         actionURL = nil
-        updateIcon(symbolName: "archivebox", color: MacAssistantUI.Color.blue)
+        updateIcon(symbolName: "archivebox", color: MacAssistantUI.Color.accent)
         titleLabel.stringValue = title
         detailLabel.stringValue = detail
         progressIndicator.isHidden = false
-        progressIndicator.isIndeterminate = true
-        progressIndicator.startAnimation(nil)
+        progressIndicator.setProgress(nil)
         closeButton.isHidden = true
         cancellationHandler = onCancel
         cancelButton.isHidden = onCancel == nil
@@ -56,10 +55,7 @@ final class ContextMenuProgressWindowController: NSWindowController {
         guard !progressIndicator.isHidden, cancelButton.isEnabled else { return }
         detailLabel.stringValue = detail
         if let fractionCompleted {
-            progressIndicator.isIndeterminate = false
-            progressIndicator.minValue = 0
-            progressIndicator.maxValue = 1
-            progressIndicator.doubleValue = min(1, max(0, fractionCompleted))
+            progressIndicator.setProgress(fractionCompleted)
         }
     }
 
@@ -69,12 +65,13 @@ final class ContextMenuProgressWindowController: NSWindowController {
         updateIcon(symbolName: "checkmark.circle.fill", color: MacAssistantUI.Color.green)
         titleLabel.stringValue = "操作完成"
         detailLabel.stringValue = detail
-        progressIndicator.stopAnimation(nil)
         progressIndicator.isHidden = true
         closeButton.isHidden = false
         cancellationHandler = nil
         cancelButton.isHidden = true
         setActionButtonsHidden(resultURL == nil)
+        MacMotion.pulse(iconView, scale: 1.17)
+        MacMotion.appear(closeButton.superview ?? closeButton, y: 5)
         if autoClose ?? (resultURL == nil) {
             showCentered()
             scheduleClose()
@@ -83,19 +80,34 @@ final class ContextMenuProgressWindowController: NSWindowController {
         }
     }
 
+    func showCancelled() {
+        closeWorkItem?.cancel()
+        cancellationHandler = nil
+        actionURL = nil
+        updateIcon(symbolName: "stop.circle.fill", color: .secondaryLabelColor)
+        titleLabel.stringValue = "操作已取消"
+        detailLabel.stringValue = "任务已停止"
+        progressIndicator.isHidden = true
+        closeButton.isHidden = false
+        cancelButton.isHidden = true
+        setActionButtonsHidden(true)
+        MacMotion.appear(closeButton, y: 4)
+        scheduleClose()
+    }
+
     func showError(detail: String) {
         closeWorkItem?.cancel()
         actionURL = nil
         updateIcon(symbolName: "exclamationmark.triangle.fill", color: .systemRed)
         titleLabel.stringValue = "操作失败"
         detailLabel.stringValue = detail
-        progressIndicator.stopAnimation(nil)
         progressIndicator.isHidden = true
         closeButton.isHidden = false
         cancellationHandler = nil
         cancelButton.isHidden = true
         setActionButtonsHidden(true)
         showCentered()
+        MacMotion.invalidInput(iconView)
         NSSound.beep()
     }
 
@@ -105,7 +117,7 @@ final class ContextMenuProgressWindowController: NSWindowController {
         MacGlassSurface.installPanel(in: window, content: contentView)
 
         let iconWrap = LayerBackedView(
-            backgroundColor: MacAssistantUI.Color.blue.withAlphaComponent(0.12),
+            backgroundColor: MacAssistantUI.Color.accent.withAlphaComponent(0.12),
             cornerRadius: 10
         )
         iconWrap.widthAnchor.constraint(equalToConstant: 42).isActive = true
@@ -122,11 +134,6 @@ final class ContextMenuProgressWindowController: NSWindowController {
         detailLabel.textColor = .secondaryLabelColor
         detailLabel.maximumNumberOfLines = 2
         detailLabel.translatesAutoresizingMaskIntoConstraints = false
-
-        progressIndicator.style = .bar
-        progressIndicator.isIndeterminate = true
-        progressIndicator.controlSize = .small
-        progressIndicator.translatesAutoresizingMaskIntoConstraints = false
 
         closeButton.target = self
         closeButton.action = #selector(closePressed)
@@ -182,7 +189,7 @@ final class ContextMenuProgressWindowController: NSWindowController {
             actionStack.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -24),
             actionStack.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -18)
         ])
-        updateIcon(symbolName: "archivebox", color: MacAssistantUI.Color.blue)
+        updateIcon(symbolName: "archivebox", color: MacAssistantUI.Color.accent)
     }
 
     private func setActionButtonsHidden(_ isHidden: Bool) {
@@ -192,6 +199,8 @@ final class ContextMenuProgressWindowController: NSWindowController {
     }
 
     private func updateIcon(symbolName: String, color: NSColor) {
+        MacMotion.replaceContent(iconView)
+        MacMotion.replaceContent(titleLabel)
         iconView.image = MacAssistantUI.symbol(symbolName, pointSize: 22, weight: .semibold)
         iconView.contentTintColor = color
     }
@@ -227,6 +236,8 @@ final class ContextMenuProgressWindowController: NSWindowController {
     @objc private func cancelPressed() {
         guard let cancellationHandler else { return }
         cancelButton.isEnabled = false
+        updateIcon(symbolName: "stop.circle", color: .secondaryLabelColor)
+        MacMotion.replaceContent(detailLabel)
         detailLabel.stringValue = "正在取消并清理临时文件..."
         cancellationHandler()
     }
@@ -244,7 +255,8 @@ final class ContextMenuProgressWindowController: NSWindowController {
     @objc private func copyPathPressed() {
         guard let actionURL else { return }
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(actionURL.path, forType: .string)
+        guard NSPasteboard.general.setString(actionURL.path, forType: .string) else { return }
+        copyPathButton.confirmCopy()
         detailLabel.stringValue = "已复制路径：\(actionURL.path)"
     }
 }

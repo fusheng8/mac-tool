@@ -153,7 +153,11 @@ final class OnboardingWindowController: NSWindowController {
         ])
     }
 
-    private func renderPage() {
+    private func renderPage(direction: CGFloat = 0) {
+        if direction != 0 {
+            for view in [iconView, titleLabel, detailLabel] { MacMotion.appear(view, x: direction * 14) }
+            MacMotion.replaceContent(stepLabel)
+        }
         let page = pages[pageIndex]
         stepLabel.stringValue = "第 \(pageIndex + 1) 步，共 \(pages.count) 步"
         iconView.image = MacAssistantUI.symbol(page.symbol, pointSize: 48, weight: .regular)
@@ -190,13 +194,13 @@ final class OnboardingWindowController: NSWindowController {
     @objc private func goBack() {
         guard pageIndex > 0 else { return }
         pageIndex -= 1
-        renderPage()
+        renderPage(direction: -1)
     }
 
     @objc private func goNext() {
         guard pageIndex == pages.count - 1 else {
             pageIndex += 1
-            renderPage()
+            renderPage(direction: 1)
             return
         }
         do {
@@ -209,6 +213,7 @@ final class OnboardingWindowController: NSWindowController {
         } catch {
             detailLabel.stringValue = "无法保存引导设置：\(error.localizedDescription)"
             detailLabel.textColor = .systemRed
+            MacMotion.invalidInput(detailLabel)
         }
     }
 }

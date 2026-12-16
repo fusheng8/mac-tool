@@ -26,13 +26,8 @@ struct PortUsage: Hashable, Identifiable {
         PortAddressScope(address: listenAddress)
     }
 
-    var displayName: String {
-        if let runningAppName = NSRunningApplication(processIdentifier: pid)?.localizedName,
-           !runningAppName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return runningAppName
-        }
-        return command
-    }
+    var localizedName: String?
+    var displayName: String { localizedName ?? command }
 
     var displayPath: String {
         if let bundlePath, !bundlePath.isEmpty {
@@ -449,22 +444,47 @@ final class PortManager {
         }
     }
 
-    func resourceSnapshot(pid: Int32) throws -> ProcessResourceSnapshot {
-        let psInfo = try runPS(pid: pid)
-        let taskInfo = Self.taskInfo(pid: pid)
-        let openFileCount = try? openFileCount(pid: pid)
+    struct ResourceBaseline {
+        let time: TimeInterval
+        let cpuNanos: UInt64?
+        let commandLine: String
+    }
 
-        return ProcessResourceSnapshot(
-            cpuPercent: psInfo.cpuPercent,
-            residentMemoryBytes: taskInfo?.residentMemoryBytes,
-            virtualMemoryBytes: taskInfo?.virtualMemoryBytes,
-            threadCount: taskInfo?.threadCount,
-            openFileCount: openFileCount,
-            parentPID: psInfo.parentPID,
-            state: psInfo.state,
-            elapsedTime: psInfo.elapsedTime,
-            commandLine: psInfo.commandLine
+    func resourceSnapshot(for usage: PortUsage, previous: ResourceBaseline?) throws -> (ProcessResourceSnapshot, ResourceBaseline) {
+        let pid = usage.pid
+        if let expected = usage.processIdentity, processInspector.identity(pid: pid) != expected {
+            throw PortManagerError.staleProcess("进程已退出或发生变化，请刷新。")
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        // Read the command line only when opening. Subsequent samples stay in process.
+        let psInfo = previous == nil ? try? runPS(pid: pid) : nil
+        let task = Self.taskInfo(pid: pid)
+        var bsd = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        let hasInfo = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, size) == size
+        guard hasInfo || task != nil || psInfo != nil else {
+            throw PortManagerError.commandFailed("无法读取进程")
+        }
+        var cpu = psInfo?.cpuPercent
+        if let previous, let start = previous.cpuNanos, let end = task?.cpuNanos, end >= start, now > previous.time {
+            cpu = Double(end - start) / (now - previous.time) / 1e7
+        }
+        let command = previous?.commandLine ?? psInfo?.commandLine ?? usage.command
+        let seconds = max(0, Int(Date().timeIntervalSince1970) - Int(bsd.pbi_start_tvsec))
+        let elapsed = String(format: "%02d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60)
+        let states: [UInt32: String] = [1: "启动中", 2: "运行", 3: "休眠", 4: "已暂停", 5: "已退出"]
+        let snapshot = ProcessResourceSnapshot(
+            cpuPercent: cpu,
+            residentMemoryBytes: task?.residentMemoryBytes,
+            virtualMemoryBytes: task?.virtualMemoryBytes,
+            threadCount: task?.threadCount,
+            openFileCount: Self.openFileCount(pid: pid),
+            parentPID: hasInfo ? Int32(exactly: bsd.pbi_ppid) : psInfo?.parentPID,
+            state: states[bsd.pbi_status] ?? psInfo?.state ?? "",
+            elapsedTime: hasInfo ? elapsed : psInfo?.elapsedTime ?? "",
+            commandLine: command
         )
+        return (snapshot, ResourceBaseline(time: now, cpuNanos: task?.cpuNanos, commandLine: command))
     }
 
     private func runLsof(arguments: [String]) throws -> String {
@@ -537,18 +557,14 @@ final class PortManager {
         )
     }
 
-    private func openFileCount(pid: Int32) throws -> Int {
-        let result = try commandRunner.run(
-            executableURL: URL(fileURLWithPath: "/usr/sbin/lsof"),
-            arguments: ["-nP", "-p", "\(pid)", "-F", "f"],
-            timeout: 20,
-            outputLimit: 16 * 1_024 * 1_024
-        )
-        let output = String(decoding: result.stdout, as: UTF8.self)
-        if result.exitCode != 0 && output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            throw PortManagerError.commandFailed("lsof 查询进程打开文件失败")
-        }
-        return output.split(separator: "\n").filter { $0.first == "f" }.count
+    private static func openFileCount(pid: Int32) -> Int? {
+        let size = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+        guard size > 0, size <= 1_048_576 else { return nil }
+        let storage = UnsafeMutableRawPointer.allocate(byteCount: Int(size), alignment: MemoryLayout<proc_fdinfo>.alignment)
+        defer { storage.deallocate() }
+        let result = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, storage, size)
+        guard result > 0, result < size else { return nil }
+        return Int(result) / MemoryLayout<proc_fdinfo>.stride
     }
 
     private func parseLsofOutput(_ output: String) -> [PortUsage] {
@@ -558,6 +574,9 @@ final class PortManager {
         var currentProtocol = ""
         var results: [PortUsage] = []
         var seenIDs = Set<String>()
+        // A single proxy or container runtime can own thousands of endpoints.
+        // Scope the lookup to this scan so a reused PID never inherits old data.
+        var processes: [Int32: (name: String?, bundle: String?, path: String, identity: PortProcessIdentity?)] = [:]
 
         for rawLine in output.split(separator: "\n", omittingEmptySubsequences: true) {
             guard let field = rawLine.first else { continue }
@@ -588,7 +607,13 @@ final class PortManager {
                 }
                 seenIDs.insert(id)
 
-                let bundlePath = NSRunningApplication(processIdentifier: pid)?.bundleURL?.path
+                if processes[pid] == nil {
+                    let app = NSRunningApplication(processIdentifier: pid)
+                    let identity = processInspector.identity(pid: pid)
+                    processes[pid] = (app?.localizedName, app?.bundleURL?.path,
+                                      identity?.executablePath ?? Self.executablePath(pid: pid), identity)
+                }
+                guard let process = processes[pid] else { continue }
                 results.append(PortUsage(
                     port: port,
                     protocolName: protocolName,
@@ -596,9 +621,10 @@ final class PortManager {
                     pid: pid,
                     command: currentCommand,
                     user: currentUser,
-                    executablePath: Self.executablePath(pid: pid),
-                    bundlePath: bundlePath,
-                    processIdentity: processInspector.identity(pid: pid)
+                    executablePath: process.path,
+                    bundlePath: process.bundle,
+                    processIdentity: process.identity,
+                    localizedName: process.name
                 ))
             default:
                 continue
@@ -617,7 +643,7 @@ final class PortManager {
         return String(cString: buffer)
     }
 
-    private static func taskInfo(pid: Int32) -> TaskProcessInfo? {
+    static func taskInfo(pid: Int32) -> TaskProcessInfo? {
         var info = proc_taskinfo()
         let result = withUnsafeMutablePointer(to: &info) { pointer in
             pointer.withMemoryRebound(to: UInt8.self, capacity: MemoryLayout<proc_taskinfo>.size) { rebound in
@@ -630,6 +656,7 @@ final class PortManager {
         return TaskProcessInfo(
             residentMemoryBytes: info.pti_resident_size,
             virtualMemoryBytes: info.pti_virtual_size,
+            cpuNanos: info.pti_total_user + info.pti_total_system,
             threadCount: Int(info.pti_threadnum)
         )
     }
@@ -643,8 +670,9 @@ private struct PSProcessInfo {
     let commandLine: String
 }
 
-private struct TaskProcessInfo {
+struct TaskProcessInfo {
     let residentMemoryBytes: UInt64
     let virtualMemoryBytes: UInt64
+    let cpuNanos: UInt64
     let threadCount: Int
 }
