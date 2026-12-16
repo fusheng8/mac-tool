@@ -18,6 +18,9 @@ jobs:
     # Keep this status context stable: main branch protection requires "Swift Build".
     name: Swift Build
     runs-on: macos-15
+    # The runner default is Xcode 16.4, which excludes NSGlassEffectView.
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
