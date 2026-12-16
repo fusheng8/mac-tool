@@ -56,9 +56,27 @@ if [[ ! "$APP_BUILD_VERSION" =~ '^[0-9]+$' ]]; then
 fi
 
 cd "$ROOT_DIR"
+BIN_DIR="$(swift build "${SWIFT_PACKAGE_ARGS[@]}" -c release --arch arm64 --show-bin-path)"
+# PhoneNumberKit's ObjC formatter retains SwiftPM's generated accessor even when
+# the app supplies its own metadata callback. Resolve the packaged JSON from
+# Contents/Resources without compiling a fallback to the builder's home directory.
+# This compiler overlay leaves the dependency and SwiftPM's debug sources intact.
+mkdir -p "$BIN_DIR"
+overlay="$BIN_DIR/phone-resources.json"
+python3 - "$BIN_DIR" "$ROOT_DIR/scripts/PhoneResources.swift" "$overlay" <<'PYTHON'
+import json
+import pathlib
+import sys
+
+source = pathlib.Path(sys.argv[1]) / "PhoneNumberKit.build/DerivedSources/resource_bundle_accessor.swift"
+pathlib.Path(sys.argv[3]).write_text(json.dumps({
+    "version": 0, "use-external-names": False,
+    "roots": [{"type": "file", "name": str(source), "external-contents": sys.argv[2]}]
+}))
+PYTHON
+SWIFT_PACKAGE_ARGS+=(-Xswiftc -vfsoverlay -Xswiftc "$overlay")
 swift build "${SWIFT_PACKAGE_ARGS[@]}" -c release --arch arm64 --product mac-tool -Xswiftc -gnone -Xswiftc -warnings-as-errors
 swift build "${SWIFT_PACKAGE_ARGS[@]}" -c release --arch arm64 --product mac-tool-finder-sync -Xswiftc -gnone -Xswiftc -warnings-as-errors
-BIN_DIR="$(swift build "${SWIFT_PACKAGE_ARGS[@]}" -c release --arch arm64 --show-bin-path)"
 
 BUILD_DIR="${MAC_TOOL_BUILD_DIR:-$ROOT_DIR/.build}"
 SPARKLE_FRAMEWORK_SOURCE="$BUILD_DIR/artifacts/sparkle/Sparkle/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework"
@@ -88,6 +106,10 @@ cp "$BIN_DIR/mac-tool" "$MACOS_DIR/mac-tool"
 cp "$BIN_DIR/mac-tool-finder-sync" "$EXTENSION_MACOS_DIR/mac-tool-finder-sync"
 strip -S "$MACOS_DIR/mac-tool"
 strip -S "$EXTENSION_MACOS_DIR/mac-tool-finder-sync"
+if LC_ALL=C grep -aqE '/Users/[^/]+/' "$MACOS_DIR/mac-tool"; then
+    echo "主程序包含用户目录绝对路径，停止打包。" >&2
+    exit 1
+fi
 ditto "$SPARKLE_FRAMEWORK_SOURCE" "$FRAMEWORKS_DIR/Sparkle.framework"
 SPARKLE_RESOURCES_DIR="$FRAMEWORKS_DIR/Sparkle.framework/Versions/B/Resources"
 SPARKLE_ZH_CN_STRINGS="$SPARKLE_RESOURCES_DIR/zh_CN.lproj/Sparkle.strings"
