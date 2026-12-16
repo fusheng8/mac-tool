@@ -28,6 +28,7 @@ struct PortUsage: Hashable, Identifiable {
 
     var localizedName: String?
     var displayName: String { localizedName ?? command }
+    var canRequestStop: Bool { pid > 1 && pid != getpid() && processIdentity?.pid == pid }
 
     var displayPath: String {
         if let bundlePath, !bundlePath.isEmpty {
@@ -414,18 +415,18 @@ final class PortManager {
 
     func stop(_ usage: PortUsage, method: PortStopMethod) throws {
         let pid = usage.pid
-        guard pid > 0 else {
-            throw PortManagerError.killFailed(pid: pid, reason: "无效 PID")
+        guard pid > 1 else {
+            throw PortManagerError.killFailed(pid: pid, reason: "无效或受保护的 PID")
         }
         guard pid != getpid() else {
             throw PortManagerError.killFailed(pid: pid, reason: "不能停止当前应用")
         }
-        guard let expectedIdentity = usage.processIdentity,
+        guard let expectedIdentity = usage.processIdentity, expectedIdentity.pid == pid,
               let currentIdentity = processInspector.identity(pid: pid),
               currentIdentity == expectedIdentity else {
             throw PortManagerError.staleProcess("端口列表已过期：PID \(pid) 已退出或已被其他进程复用，请刷新后重试。")
         }
-        guard try processStillOwnsEndpoint(usage) else {
+        guard try processStillOwnsEndpoint(usage), processInspector.identity(pid: pid) == expectedIdentity else {
             throw PortManagerError.staleProcess("端口列表已过期：进程 \(pid) 已不再占用 \(usage.endpoint)，请刷新后重试。")
         }
 

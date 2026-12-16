@@ -289,7 +289,7 @@ enum ClipboardPreviewSupport {
             if fileCount > 0 {
                 details.append(fileCount == 1 ? "1 个文件" : "\(fileCount) 个文件")
             }
-            if let format = formatText(for: item, url: previewURL) {
+            if fileCount == 1, let format = formatText(for: item, url: firstFileURL(in: item) ?? previewURL) {
                 details.append(format)
             }
         case .richText:
@@ -321,7 +321,7 @@ enum ClipboardPreviewSupport {
             details.append("\(characterCount(for: item, fallbackText: resolvedText)) 个字符")
         }
 
-        if let byteCount = byteCountText(item.metadata.contentByteCount) {
+        if kind != .file, let byteCount = byteCountText(item.metadata.contentByteCount) {
             details.append(byteCount)
         }
         let sourceApp = item.sourceApplicationName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -341,7 +341,7 @@ enum ClipboardPreviewSupport {
     static func byteCountText(_ byteCount: Int?) -> String? {
         guard let byteCount, byteCount > 0 else { return nil }
         let formatter = ByteCountFormatter()
-        formatter.allowedUnits = [.useKB, .useMB, .useGB]
+        formatter.allowedUnits = [.useBytes, .useKB, .useMB, .useGB]
         formatter.countStyle = .file
         formatter.includesUnit = true
         formatter.includesCount = true

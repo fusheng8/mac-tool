@@ -789,6 +789,14 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
         if let url = manager.locationURL(for: usage) {
             menu.addAction("在 Finder 中显示") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
         }
+        menu.addItem(.separator())
+        menu.addAction("强行停止…") { [weak self] in self?.stop(usage, method: .kill) }
+        menu.autoenablesItems = false
+        if let force = menu.items.last {
+            force.isEnabled = usage.canRequestStop
+            force.toolTip = force.isEnabled ? "强行停止 \(usage.displayName)（PID \(usage.pid)）" : "无法安全确认目标进程，或此进程受保护"
+            force.image = MacAssistantUI.symbol("xmark.octagon", pointSize: 14)
+        }
         return menu
     }
 
@@ -801,29 +809,40 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
     }
 
     private func stop(_ usage: PortUsage, method: PortStopMethod) {
-        guard confirmStop(usage, method: method) else {
-            return
-        }
-
-        do {
-            try manager.stop(usage, method: method)
-            AppLogger.shared.info("已请求停止端口进程：method=\(method.displayName), port=\(usage.port), pid=\(usage.pid), app=\(usage.displayName)")
-            DispatchQueue.main.asyncAfter(deadline: .now() + (method == .graceful ? 1.2 : 0.5)) { [weak self] in
-                self?.refresh()
-            }
-        } catch {
-            showAlert(title: "停止失败", message: error.localizedDescription)
+        guard usage.canRequestStop, let window, window.attachedSheet == nil else { return }
+        let alert = NSAlert()
+        let action = method == .kill ? "强行停止" : method.displayName
+        alert.messageText = "确认\(action)「\(usage.displayName)」？"
+        let target = "PID \(usage.pid)  ·  \(usage.protocolName)  ·  \(usage.endpoint)"
+        alert.informativeText = "\(target)\n\n\(method.riskDescription)\n此操作会影响该进程占用的所有端口。"
+        alert.alertStyle = method == .kill ? .critical : (method == .terminate ? .warning : .informational)
+        let cancel = alert.addButton(withTitle: "取消")
+        let confirm = alert.addButton(withTitle: action)
+        confirm.hasDestructiveAction = true
+        confirm.keyEquivalent = ""
+        cancel.keyEquivalent = "\u{1b}"
+        alert.window.defaultButtonCell = cancel.cell as? NSButtonCell
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard response == .alertSecondButtonReturn, let self else { return }
+            self.performStop(usage, method: method)
         }
     }
 
-    private func confirmStop(_ usage: PortUsage, method: PortStopMethod) -> Bool {
-        let alert = NSAlert()
-        alert.messageText = "确认使用「\(method.displayName)」停止 \(usage.displayName)？"
-        alert.informativeText = "\(method.riskDescription)\n\n目标：PID \(usage.pid)，端口 \(usage.port)，监听地址 \(usage.endpoint)。"
-        alert.alertStyle = method == .kill ? .critical : (method == .terminate ? .warning : .informational)
-        alert.addButton(withTitle: method.displayName)
-        alert.addButton(withTitle: "取消")
-        return alert.runModal() == .alertFirstButtonReturn
+    private func performStop(_ usage: PortUsage, method: PortStopMethod) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self, manager] in
+            let result = Result { try manager.stop(usage, method: method) }
+            DispatchQueue.main.async { [weak self] in
+                switch result {
+                case .success:
+                    AppLogger.shared.info("已请求停止端口进程：method=\(method.displayName), port=\(usage.port), pid=\(usage.pid), app=\(usage.displayName)")
+                    DispatchQueue.main.asyncAfter(deadline: .now() + (method == .graceful ? 1.2 : 0.5)) { [weak self] in
+                        self?.refresh()
+                    }
+                case .failure(let error):
+                    self?.showAlert(title: "停止失败", message: error.localizedDescription)
+                }
+            }
+        }
     }
 
     private func toggleFavoritePort(_ port: Int) {
@@ -1360,6 +1379,7 @@ final class PortDetailWindowController: NSWindowController, NSWindowDelegate {
             row.addSubview(copyKillButton)
 
             let stopMethodPopup = MacSelectControl()
+            stopMethodPopup.isEnabled = usage.canRequestStop
             stopMethodPopup.items = PortStopMethod.allCases.map(\.displayName)
             stopMethodPopup.selectedIndex = PortStopMethod.allCases.firstIndex(of: .terminate) ?? 1
             stopMethodPopup.toolTip = "正常退出风险最低，TERM 可清理，KILL 立即强制结束。"
@@ -1368,6 +1388,7 @@ final class PortDetailWindowController: NSWindowController, NSWindowDelegate {
             row.addSubview(stopMethodPopup)
 
             let stopButton = MacTextButton(title: "停止运行", role: .destructive)
+            stopButton.isEnabled = usage.canRequestStop
             stopButton.target = self
             stopButton.action = #selector(stopPressed)
             stopButton.translatesAutoresizingMaskIntoConstraints = false
@@ -1423,8 +1444,8 @@ final class PortDetailWindowController: NSWindowController, NSWindowDelegate {
                 case .success(let (snapshot, baseline)):
                     self.baseline = baseline
                     self.isProcessAlive = true
-                    self.stopButton?.isEnabled = self.usage.pid != getpid()
-                    self.stopMethodPopup?.isEnabled = self.usage.pid != getpid()
+                    self.stopButton?.isEnabled = self.usage.canRequestStop
+                    self.stopMethodPopup?.isEnabled = self.usage.canRequestStop
                     self.apply(snapshot: snapshot)
                 case .failure:
                     self.refreshTimer?.invalidate()

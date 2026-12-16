@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import XCTest
@@ -753,6 +754,60 @@ final class PortSafetyTests: XCTestCase {
         let usages = try manager.listListeningPorts()
         XCTAssertEqual(usages.map(\.port), [5353])
         XCTAssertEqual(usages.first?.endpoint, "*:5353")
+    }
+
+    @MainActor
+    func testForceStopMenuCanBeCancelled() async throws {
+        _ = NSApplication.shared
+        let identity = PortProcessIdentity(pid: 987650, startTimeMicroseconds: 1, executablePath: "/tmp/test")
+        let runner = StubPortCommandRunner(tcpOutput: "p987650\ncDemo\nLuser\nPTCP\nn127.0.0.1:8080\n", udpOutput: "")
+        let signals = StubPortSignalSender()
+        let manager = PortManager(commandRunner: runner, processInspector: StubPortProcessInspector(identity: identity),
+                                  signalSender: signals)
+        let view = PortManagementView(manager: manager)
+        let window = NSPanel(contentRect: NSRect(x: -15000, y: -15000, width: 950, height: 500),
+                             styleMask: [.titled, .nonactivatingPanel], backing: .buffered, defer: false)
+        window.contentView = view
+        window.orderBack(nil)
+        defer { window.orderOut(nil) }
+        view.refresh()
+        func table(in root: NSView) -> MacActionTableView? {
+            if let root = root as? MacActionTableView { return root }
+            for child in root.subviews {
+                if let table = table(in: child) { return table }
+            }
+            return nil
+        }
+        let list = try XCTUnwrap(table(in: view))
+        for _ in 0..<100 where list.numberOfRows == 0 { try await Task.sleep(nanoseconds: 10_000_000) }
+        let menu = try XCTUnwrap(list.rowMenu?(0))
+        let item = try XCTUnwrap(menu.item(withTitle: "强行停止…"))
+        XCTAssertTrue(item.isEnabled)
+        menu.performActionForItem(at: menu.index(of: item))
+        let sheet = try XCTUnwrap(window.attachedSheet)
+        XCTAssertEqual(sheet.defaultButtonCell?.title, "取消")
+        XCTAssertTrue(signals.sent.isEmpty)
+        window.endSheet(sheet, returnCode: .alertFirstButtonReturn)
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertTrue(signals.sent.isEmpty)
+    }
+
+    func testForceStopRechecksPortBeforeSendingKill() throws {
+        let identity = PortProcessIdentity(pid: 100, startTimeMicroseconds: 1, executablePath: "/tmp/test")
+        let inspector = StubPortProcessInspector(identity: identity)
+        let output = "p100\nctest\nLuser\nPUDP\nn*:3722\n"
+        let signals = StubPortSignalSender()
+        let stale = PortManager(commandRunner: StubPortCommandRunner(tcpOutput: "", udpOutput: output, validationOutput: ""),
+                                processInspector: inspector, signalSender: signals)
+        let usage = try XCTUnwrap(stale.listListeningPorts().first)
+        XCTAssertThrowsError(try stale.stop(usage, method: .kill))
+        XCTAssertTrue(signals.sent.isEmpty)
+        let active = PortManager(commandRunner: StubPortCommandRunner(tcpOutput: "", udpOutput: output, validationOutput: output),
+                                 processInspector: inspector, signalSender: signals)
+        try active.stop(usage, method: .kill)
+        XCTAssertEqual(signals.sent.count, 1)
+        XCTAssertEqual(signals.sent.first?.signal, SIGKILL)
+        XCTAssertEqual(signals.sent.first?.pid, 100)
     }
 
     func testStopRejectsReusedPIDAndAllowsUnchangedIdentity() throws {

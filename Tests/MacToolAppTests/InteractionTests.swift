@@ -339,6 +339,97 @@ final class InteractionTests: XCTestCase {
     }
 
     @MainActor
+    func testWideClipboardImageAndZoom() async throws {
+        let (_, clipboard) = try await fixture()
+        let history = ClipboardHistoryWindowController(controller: clipboard)
+        let visible = NSRect(x: -1440, y: 24, width: 1440, height: 860)
+        let source = ClipboardHistoryWindowController.panelFrame(in: visible)
+        let pixels = NSSize(width: 3370, height: 348)
+        let frame = ClipboardHistoryWindowController.previewFrame(in: visible, beside: source,
+                                                                 pixels: pixels, backing: 2)
+        XCTAssertTrue(visible.contains(frame))
+        XCTAssertFalse(frame.intersects(source))
+        XCTAssertLessThan(frame.height, 260)
+        XCTAssertGreaterThan(frame.width, 900)
+        let tall = ClipboardHistoryWindowController.previewFrame(in: visible, beside: source,
+            pixels: NSSize(width: 460, height: 5400), backing: 2)
+        XCTAssertTrue(visible.contains(tall))
+        XCTAssertGreaterThan(tall.height, tall.width)
+
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 3370, pixelsHigh: 348,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+        let context = try XCTUnwrap(NSGraphicsContext(bitmapImageRep: bitmap))
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = context
+        NSColor.white.setFill()
+        NSRect(origin: .zero, size: pixels).fill()
+        let titles = ["今日访问", "设备", "浏览器", "系统", "状态"]
+        let values = ["16:55:10", "MacBook Pro", "Safari", "macOS", "已完成"]
+        for (i, text) in titles.enumerated() {
+            let x = CGFloat(120 + i * 660)
+            (text as NSString).draw(at: NSPoint(x: x, y: 210), withAttributes: [
+                .font: NSFont.systemFont(ofSize: 44), .foregroundColor: NSColor.gray])
+            (values[i] as NSString).draw(at: NSPoint(x: x, y: 75), withAttributes: [
+                .font: NSFont.systemFont(ofSize: 54, weight: .medium), .foregroundColor: NSColor.black])
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: url)
+        var item = try XCTUnwrap(clipboard.history.first)
+        item.metadata.contentType = "图片"
+        item.sourceApplicationName = "Google Chrome"
+        item.metadata.contentByteCount = 90_000
+        let panel = NSPanel(contentRect: frame, styleMask: [.titled, .fullSizeContentView, .nonactivatingPanel],
+                            backing: .buffered, defer: false)
+        let root = history.makePreviewContentView(for: item, url: url)
+        panel.contentView = root
+        try checkMaterial(in: panel)
+        XCTAssertEqual(labels(root).filter { $0 == "图片预览" }.count, 1)
+        let canvas = try XCTUnwrap(descendants(of: root).compactMap { $0 as? ClipboardPreviewImageView }.first)
+        XCTAssertEqual(canvas.pixels, pixels)
+        XCTAssertTrue(canvas.bounds.insetBy(dx: -1, dy: -1).contains(canvas.imageRect))
+        XCTAssertFalse(descendants(of: root).contains { ($0 as? LayerBackedView)?.layer?.borderWidth ?? 0 > 0 })
+        try capture(panel, "preview-wide")
+        let fit = canvas.scale
+        XCTAssertTrue(canvas.handleZoom(key(24, .command, "=")))
+        XCTAssertGreaterThan(canvas.scale, fit)
+        canvas.actualSize()
+        XCTAssertEqual(canvas.scale, 1)
+        XCTAssertTrue(canvas.handleZoom(key(29, .command, "0")))
+        XCTAssertEqual(canvas.scale, fit)
+        XCTAssertFalse(canvas.handleZoom(key(18, .command, "1")))
+    }
+
+    @MainActor
+    func testOtherClipboardPreviewsHaveOneHeader() async throws {
+        let (_, clipboard) = try await fixture()
+        let history = ClipboardHistoryWindowController(controller: clipboard)
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 540, height: 350),
+                            styleMask: [.titled, .fullSizeContentView], backing: .buffered, defer: false)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("preview.txt")
+        for (name, text, title) in [
+            ("table", "名称,状态,完成时间\n测试,完成,10:23\n归档,完成,10:27", "表格预览"),
+            ("url", "https://example.org/notes/preview", "链接预览"),
+            ("file", "/Applications/Safari.app", "文件预览"),
+            ("markdown", "# 今日工作\n\n- 调整间距\n- 验证深浅色外观", "Markdown 预览"),
+            ("json", "{\"version\": 2, \"ready\": true}", "JSON 预览")
+        ] {
+            var item = try XCTUnwrap(clipboard.history.first)
+            item.plainText = text
+            item.metadata.contentByteCount = text.utf8.count
+            let root = history.makePreviewContentView(for: item, url: url)
+            panel.contentView = root
+            try checkMaterial(in: panel)
+            XCTAssertEqual(labels(root).filter { $0 == title }.count, 1, name)
+            XCTAssertFalse(labels(root).contains { $0.contains("  0 KB") })
+            if name == "file" { XCTAssertTrue(labels(root).contains(text)) }
+            try capture(panel, "preview-" + name)
+        }
+    }
+
+    @MainActor
     func testPortExpansionAndFilter() async throws {
         struct Runner: PortCommandRunning {
             func run(executableURL: URL, arguments: [String], timeout: TimeInterval, outputLimit: Int) throws -> PortCommandOutput {
@@ -361,7 +452,11 @@ final class InteractionTests: XCTestCase {
         XCTAssertEqual(table.numberOfRows, 5)
         guard table.numberOfRows == 5 else { return }
         XCTAssertTrue(labels(actions).contains("5/5 个监听端口"))
-        XCTAssertTrue(try XCTUnwrap(table.rowMenu?(0)).items.contains { $0.title == "复制监听地址" })
+        let menu = try XCTUnwrap(table.rowMenu?(0))
+        XCTAssertTrue(menu.items.contains { $0.title == "复制监听地址" })
+        XCTAssertEqual(menu.items.last?.title, "强行停止…")
+        XCTAssertTrue(menu.items.dropLast().last?.isSeparatorItem == true)
+        XCTAssertFalse(try XCTUnwrap(menu.items.last).isEnabled, "A missing process identity must disable force stop")
         view.toggleExpansion(at: 0)
         window.layoutIfNeeded()
         XCTAssertGreaterThan(table.rect(ofRow: 0).height, table.rect(ofRow: 1).height)
