@@ -56,6 +56,8 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
     private var quickLookItem: ClipboardQuickLookItem?
     private var quickLookCleanupURL: URL?
     private var previewPanel: NSPanel?
+    private weak var imagePreview: ClipboardPreviewImageView?
+    private var preferredPreviewHeight = Layout.previewSize.height
     private var previewedItemID: UUID?
     private var quickLookKeyMonitor: Any?
     private var ignoreOutsideClicksUntil: TimeInterval = 0
@@ -189,7 +191,7 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
         let frame = Self.panelFrame(in: screen.visibleFrame, preserving: window.frame)
         if frame != window.frame { window.setFrame(frame, display: true) }
         if let previewPanel, previewPanel.isVisible {
-            previewPanel.setFrame(previewFrame(for: previewPanel), display: true)
+            previewPanel.setFrame(currentPreviewFrame(), display: true)
         }
     }
 
@@ -904,6 +906,7 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
         // Let the original event reach the input method without invoking panel actions.
         guard !searchField.hasMarkedText() else { return false }
         let flags = event.modifierFlags.intersection([.command, .shift, .control, .option])
+        if previewPanel?.isVisible == true, imagePreview?.handleZoom(event) == true { return true }
         let editing = window?.firstResponder === searchField
         if event.isARepeat, [36, 76, 53].contains(event.keyCode) { return true }
         if event.keyCode == 53 {
@@ -1264,7 +1267,7 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
         let panel = previewPanel ?? makePreviewPanel()
         previewPanel = panel
         panel.contentView = makePreviewContentView(for: item, url: previewURL)
-        panel.setFrame(previewFrame(for: panel), display: true)
+        panel.setFrame(currentPreviewFrame(), display: true)
         let wasOpen = panel.isVisible
         panel.orderFrontRegardless()
         if let content = panel.contentView {
@@ -1284,6 +1287,7 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
     private func clearQuickLookPreviewState() {
         quickLookItem = nil
         previewedItemID = nil
+        if previewPanel?.isVisible != true { previewPanel?.contentView = nil }
         if let quickLookKeyMonitor {
             NSEvent.removeMonitor(quickLookKeyMonitor)
             self.quickLookKeyMonitor = nil
@@ -1316,19 +1320,38 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
         return panel
     }
 
-    private func previewFrame(for panel: NSPanel) -> NSRect {
+    private func currentPreviewFrame() -> NSRect {
         let sourceFrame = window?.frame ?? NSRect(origin: NSEvent.mouseLocation, size: Layout.defaultSize)
         let screen = window?.screen
             ?? NSScreen.screens.first { NSMouseInRect(sourceFrame.origin, $0.frame, false) }
             ?? NSScreen.main
         let visibleFrame = screen?.visibleFrame ?? sourceFrame
-        let size = NSSize(
-            width: min(Layout.previewSize.width, visibleFrame.width - Layout.screenMargin * 2),
-            height: min(Layout.previewSize.height, visibleFrame.height - Layout.screenMargin * 2)
-        )
-        let originX = visibleFrame.midX - size.width / 2
-        let originY = visibleFrame.midY - size.height / 2
-        return NSRect(origin: NSPoint(x: originX, y: originY), size: size)
+        return Self.previewFrame(in: visibleFrame, beside: sourceFrame, preferredHeight: preferredPreviewHeight,
+                                 pixels: imagePreview?.pixels, backing: screen?.backingScaleFactor ?? 1)
+    }
+
+    static func previewFrame(in visible: NSRect, beside history: NSRect, preferredHeight: CGFloat = 620,
+                             pixels: NSSize? = nil, backing: CGFloat = 1) -> NSRect {
+        let safe = visible.insetBy(dx: min(20, visible.width * 0.04), dy: min(20, visible.height * 0.04))
+        let left = history.minX - safe.minX - 18
+        let right = safe.maxX - history.maxX - 18
+        let room = min(safe.width, max(left, right))
+        let adjacent = room >= 480
+        let available = adjacent ? room : safe.width
+        var width = min(Layout.previewSize.width, available)
+        var height = min(preferredHeight, safe.height)
+        if let pixels, pixels.width > 0, pixels.height > 0 {
+            let w = pixels.width / max(1, backing), h = pixels.height / max(1, backing)
+            let limit = min(available, 1180)
+            let maxHeight = min(920, safe.height)
+            let scale = min(1, max(1, limit - 36) / w, max(1, maxHeight - 100) / h)
+            width = min(limit, max(480, ceil(w * scale) + 36))
+            height = min(maxHeight, max(204, ceil(h * scale) + 100))
+        }
+        let x = adjacent ? (left >= right ? history.minX - 18 - width : history.maxX + 18) : safe.midX - width / 2
+        let y = (adjacent ? history.midY : safe.midY) - height / 2
+        return NSRect(x: min(max(safe.minX, x), safe.maxX - width).rounded(),
+                      y: min(max(safe.minY, y), safe.maxY - height).rounded(), width: width, height: height)
     }
 
     func makePreviewContentView(for item: ClipboardHistoryItem, url: URL) -> NSView {
@@ -1338,137 +1361,109 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
             previewURL: url,
             structuredTextLimitBytes: controller.configuration.structuredPreviewLimitBytes
         )
-        let stack = NSStackView()
-        stack.orientation = .vertical
-        stack.distribution = .fill
-        stack.spacing = 0
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(stack)
-
-        let header = makePreviewHeader(descriptor: descriptor)
         let body = makePreviewBody(descriptor: descriptor, url: url, item: item)
-        header.setContentHuggingPriority(.required, for: .vertical)
-        header.setContentCompressionResistancePriority(.required, for: .vertical)
-        body.setContentHuggingPriority(.defaultLow, for: .vertical)
-        body.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
-        stack.addArrangedSubview(header)
-        stack.addArrangedSubview(body)
-
+        imagePreview = body as? ClipboardPreviewImageView
+        switch descriptor.kind {
+        case .url:
+            preferredPreviewHeight = 232
+        case .file:
+            preferredPreviewHeight = min(Layout.previewSize.height, max(164, 94 + CGFloat((body as? ClipboardPreviewFileListView)?.rowCount ?? 1) * 62))
+        case .table:
+            preferredPreviewHeight = min(Layout.previewSize.height, max(168, 66 + CGFloat(descriptor.tableRows.count) * 30))
+        case .text, .code, .json:
+            let sample = String((descriptor.displayText ?? "").prefix(1600))
+            let lines = sample.split(separator: "\n", omittingEmptySubsequences: false)
+                .reduce(0) { $0 + max(1, ($1.utf8.count + 73) / 74) }
+            preferredPreviewHeight = min(Layout.previewSize.height, max(158, 104 + CGFloat(lines) * 23))
+        default:
+            preferredPreviewHeight = Layout.previewSize.height
+        }
+        let header = makePreviewHeader(descriptor: descriptor)
+        root.addSubview(header)
+        root.addSubview(body)
+        let inset: CGFloat = [.image, .file, .url].contains(descriptor.kind) ? 18 : 0
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            stack.topAnchor.constraint(equalTo: root.topAnchor),
-            stack.bottomAnchor.constraint(equalTo: root.bottomAnchor)
+            header.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            header.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            header.topAnchor.constraint(equalTo: root.topAnchor),
+            body.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: inset),
+            body.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -inset),
+            body.topAnchor.constraint(equalTo: header.bottomAnchor, constant: inset),
+            body.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -inset)
         ])
-
         let panel = MacGlassSurface(root, placement: .panel)
         panel.translatesAutoresizingMaskIntoConstraints = true
         return panel
     }
 
+    @objc private func dismissPreview() {
+        closeQuickLookPreview()
+        if window?.isVisible == true { window?.makeKey() }
+    }
+
     private func makePreviewHeader(descriptor: ClipboardPreviewDescriptor) -> NSView {
         let header = LayerBackedView()
-        header.heightAnchor.constraint(equalToConstant: 60).isActive = true
-
-        let iconBackground = LayerBackedView(
-            backgroundColor: descriptor.tintColor.withAlphaComponent(0.12),
-            cornerRadius: 8
-        )
-        header.addSubview(iconBackground)
-
-        let iconView = NSImageView(image: MacAssistantUI.symbol(descriptor.symbolName, pointSize: 15, weight: .semibold) ?? NSImage())
-        iconView.contentTintColor = descriptor.tintColor
-        iconView.imageScaling = .scaleProportionallyDown
-        iconView.translatesAutoresizingMaskIntoConstraints = false
-        iconBackground.addSubview(iconView)
-
-        let titleLabel = NSTextField(labelWithString: descriptor.title)
-        titleLabel.font = .systemFont(ofSize: 14, weight: .semibold)
-        titleLabel.textColor = .labelColor
-        titleLabel.lineBreakMode = .byTruncatingTail
-        titleLabel.translatesAutoresizingMaskIntoConstraints = false
-        titleLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
-        titleLabel.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
-        header.addSubview(titleLabel)
-
-        let metadataStack = NSStackView()
-        metadataStack.orientation = .horizontal
-        metadataStack.alignment = .centerY
-        metadataStack.distribution = .fill
-        metadataStack.spacing = 7
-        metadataStack.translatesAutoresizingMaskIntoConstraints = false
-        metadataStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        header.addSubview(metadataStack)
-
-        for detail in descriptor.details.prefix(4) {
-            metadataStack.addArrangedSubview(makePreviewHeaderChip(detail))
+        let icon = NSImageView(image: MacAssistantUI.symbol(descriptor.symbolName, pointSize: 20) ?? NSImage())
+        icon.contentTintColor = descriptor.tintColor
+        icon.translatesAutoresizingMaskIntoConstraints = false
+        let title = MacAssistantUI.title(descriptor.title, size: 15)
+        var details = descriptor.details.filter { !descriptor.title.hasPrefix($0) }
+        if let pixels = imagePreview?.pixels {
+            let size = "\(Int(pixels.width)) × \(Int(pixels.height))"
+            if details.first?.range(of: #"^\d+x\d+$"#, options: .regularExpression) != nil { details[0] = size }
+            else { details.insert(size, at: 0) }
         }
-
+        let subtitle = MacAssistantUI.title(details.joined(separator: "  ·  "), size: 12, weight: .regular)
+        subtitle.textColor = .secondaryLabelColor
+        subtitle.toolTip = subtitle.stringValue
+        for label in [title, subtitle] {
+            label.lineBreakMode = .byTruncatingTail
+            label.maximumNumberOfLines = 1
+            label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        }
+        let close = MacIconButton(symbolName: "xmark")
+        close.style = .subtle
+        close.toolTip = "关闭预览  Esc"
+        close.setAccessibilityLabel("关闭预览")
+        close.target = self
+        close.action = #selector(dismissPreview)
         let divider = MacAssistantUI.separator()
-        header.addSubview(divider)
-
+        [icon, title, subtitle, close, divider].forEach(header.addSubview)
+        var trailing = close.leadingAnchor
+        if let controls = imagePreview?.controls {
+            header.addSubview(controls)
+            NSLayoutConstraint.activate([
+                controls.trailingAnchor.constraint(equalTo: close.leadingAnchor, constant: -12),
+                controls.centerYAnchor.constraint(equalTo: header.centerYAnchor)
+            ])
+            trailing = controls.leadingAnchor
+        }
         NSLayoutConstraint.activate([
-            iconBackground.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 16),
-            iconBackground.centerYAnchor.constraint(equalTo: header.centerYAnchor),
-            iconBackground.widthAnchor.constraint(equalToConstant: 30),
-            iconBackground.heightAnchor.constraint(equalToConstant: 30),
-
-            iconView.centerXAnchor.constraint(equalTo: iconBackground.centerXAnchor),
-            iconView.centerYAnchor.constraint(equalTo: iconBackground.centerYAnchor),
-            iconView.widthAnchor.constraint(equalToConstant: 17),
-            iconView.heightAnchor.constraint(equalToConstant: 17),
-
-            titleLabel.leadingAnchor.constraint(equalTo: iconBackground.trailingAnchor, constant: 10),
-            titleLabel.centerYAnchor.constraint(equalTo: header.centerYAnchor),
-            titleLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 126),
-
-            metadataStack.leadingAnchor.constraint(equalTo: titleLabel.trailingAnchor, constant: 16),
-            metadataStack.trailingAnchor.constraint(lessThanOrEqualTo: header.trailingAnchor, constant: -16),
-            metadataStack.centerYAnchor.constraint(equalTo: header.centerYAnchor),
-
+            header.heightAnchor.constraint(equalToConstant: 64),
+            icon.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 19),
+            icon.centerYAnchor.constraint(equalTo: header.centerYAnchor),
+            icon.widthAnchor.constraint(equalToConstant: 24),
+            title.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 12),
+            title.bottomAnchor.constraint(equalTo: header.centerYAnchor),
+            title.trailingAnchor.constraint(lessThanOrEqualTo: trailing, constant: -8),
+            subtitle.leadingAnchor.constraint(equalTo: title.leadingAnchor),
+            subtitle.topAnchor.constraint(equalTo: header.centerYAnchor, constant: 2),
+            subtitle.trailingAnchor.constraint(lessThanOrEqualTo: trailing, constant: -8),
+            close.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: -14),
+            close.centerYAnchor.constraint(equalTo: header.centerYAnchor),
             divider.leadingAnchor.constraint(equalTo: header.leadingAnchor),
             divider.trailingAnchor.constraint(equalTo: header.trailingAnchor),
             divider.bottomAnchor.constraint(equalTo: header.bottomAnchor)
         ])
-
         return header
     }
 
-    private func makePreviewHeaderChip(_ text: String) -> NSView {
-        let chip = LayerBackedView(
-            backgroundColor: MacAssistantUI.Color.card,
-            cornerRadius: 7,
-            borderColor: MacAssistantUI.Color.hairline,
-            borderWidth: 1
-        )
-        chip.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-
-        let label = NSTextField(labelWithString: text)
-        label.font = .systemFont(ofSize: 11.5, weight: .medium)
-        label.textColor = .secondaryLabelColor
-        label.lineBreakMode = .byTruncatingTail
-        label.translatesAutoresizingMaskIntoConstraints = false
-        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        chip.addSubview(label)
-
-        NSLayoutConstraint.activate([
-            label.leadingAnchor.constraint(equalTo: chip.leadingAnchor, constant: 9),
-            label.trailingAnchor.constraint(equalTo: chip.trailingAnchor, constant: -9),
-            label.topAnchor.constraint(equalTo: chip.topAnchor, constant: 4),
-            label.bottomAnchor.constraint(equalTo: chip.bottomAnchor, constant: -4),
-            chip.widthAnchor.constraint(lessThanOrEqualToConstant: 160)
-        ])
-        return chip
-    }
-
     private func makePreviewBody(descriptor: ClipboardPreviewDescriptor, url: URL, item: ClipboardHistoryItem) -> NSView {
-        let container = NSView()
-        container.translatesAutoresizingMaskIntoConstraints = false
-
         let previewView: NSView
         switch descriptor.kind {
         case .image:
-            previewView = ClipboardPreviewImageView(image: NSImage(contentsOf: url), title: nil)
+            previewView = ClipboardPreviewImageView(image: NSImage(contentsOf: url))
+                ?? ClipboardPreviewBody.emptyState(title: "无法显示图片", message: "图片数据不完整或格式不受支持", symbolName: "photo")
         case .richText:
             if let richText = richTextPreviewAttributedString(for: item) {
                 previewView = makeAttributedPreviewView(
@@ -1480,59 +1475,51 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
                     )
                 )
             } else {
-                previewView = ClipboardPreviewTextView(text: descriptor.displayText ?? "", mode: .plain, title: nil)
+                previewView = ClipboardPreviewTextView(text: descriptor.displayText ?? "", mode: .plain)
             }
         case .json:
             previewView = ClipboardPreviewTextView(
                 text: descriptor.formattedJSON ?? descriptor.displayText ?? "",
                 mode: .code,
-                showsLineNumbers: true,
-                title: nil
+                showsLineNumbers: true
             )
         case .markdown:
             previewView = makeAttributedPreviewView(attributedString: markdownPreviewAttributedString(descriptor.displayText ?? ""))
         case .url:
             if let url = descriptor.url {
-                previewView = ClipboardPreviewURLCardView(url: url, title: nil)
+                previewView = ClipboardPreviewURLCardView(url: url)
             } else {
-                previewView = ClipboardPreviewTextView(text: descriptor.displayText ?? "", mode: .plain, title: nil)
+                previewView = ClipboardPreviewTextView(text: descriptor.displayText ?? "", mode: .plain)
             }
         case .code:
             previewView = ClipboardPreviewTextView(
                 text: descriptor.displayText ?? "",
                 mode: .code,
-                showsLineNumbers: true,
-                title: nil
+                showsLineNumbers: true
             )
         case .table:
-            previewView = ClipboardPreviewTableView(rows: descriptor.tableRows, title: nil)
+            previewView = ClipboardPreviewTableView(rows: descriptor.tableRows)
         case .file:
-            previewView = ClipboardPreviewFileListView(items: previewFileItems(for: item, fallbackURL: url), title: nil)
+            previewView = ClipboardPreviewFileListView(items: previewFileItems(for: item, fallbackURL: url))
         case .text:
-            previewView = ClipboardPreviewTextView(text: descriptor.displayText ?? "", mode: .plain, title: nil)
+            previewView = ClipboardPreviewTextView(text: descriptor.displayText ?? "", mode: .plain)
         }
 
-        container.addSubview(previewView)
-        NSLayoutConstraint.activate([
-            previewView.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 14),
-            previewView.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -14),
-            previewView.topAnchor.constraint(equalTo: container.topAnchor, constant: 14),
-            previewView.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -14)
-        ])
-        return container
+        previewView.translatesAutoresizingMaskIntoConstraints = false
+        return previewView
     }
 
     private func previewFileItems(for item: ClipboardHistoryItem, fallbackURL: URL) -> [ClipboardPreviewFileListView.Item] {
         var paths = item.metadata.sourcePaths
-        if paths.isEmpty, fallbackURL.isFileURL {
-            paths = [fallbackURL.path]
-        }
         if paths.isEmpty {
             let textPaths = normalizedPreviewText(item.plainText)
                 .components(separatedBy: .newlines)
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { $0.hasPrefix("/") || $0.hasPrefix("file://") }
             paths = textPaths
+        }
+        if paths.isEmpty, fallbackURL.isFileURL, fallbackURL != quickLookCleanupURL {
+            paths = [fallbackURL.path]
         }
         return paths.map { path in
             if path.hasPrefix("file://"), let url = URL(string: path) {
@@ -1543,7 +1530,6 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
     }
 
     private func makeAttributedPreviewView(attributedString: NSAttributedString) -> NSView {
-        let card = ClipboardPreviewCard()
         let scrollView = NSScrollView()
         scrollView.drawsBackground = false
         scrollView.hasVerticalScroller = true
@@ -1556,7 +1542,7 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
         textView.isEditable = false
         textView.isSelectable = true
         textView.drawsBackground = false
-        textView.textContainerInset = NSSize(width: 16, height: 14)
+        textView.textContainerInset = NSSize(width: 21, height: 18)
         textView.textContainer?.lineFragmentPadding = 0
         textView.textContainer?.widthTracksTextView = true
         textView.isHorizontallyResizable = false
@@ -1568,88 +1554,7 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
         textView.textStorage?.setAttributedString(attributedString)
         scrollView.documentView = textView
 
-        let well = LayerBackedView(
-            backgroundColor: NSColor.textBackgroundColor,
-            cornerRadius: 8,
-            borderColor: MacAssistantUI.Color.hairline,
-            borderWidth: 1
-        )
-        well.addSubview(scrollView)
-        card.setContent(well)
-
-        NSLayoutConstraint.activate([
-            scrollView.leadingAnchor.constraint(equalTo: well.leadingAnchor),
-            scrollView.trailingAnchor.constraint(equalTo: well.trailingAnchor),
-            scrollView.topAnchor.constraint(equalTo: well.topAnchor),
-            scrollView.bottomAnchor.constraint(equalTo: well.bottomAnchor),
-            well.heightAnchor.constraint(greaterThanOrEqualToConstant: 180)
-        ])
-        return card
-    }
-
-    private func makeTextPreviewView(text: String, item: ClipboardHistoryItem) -> NSView {
-        let card = LayerBackedView(
-            backgroundColor: NSColor.textBackgroundColor,
-            cornerRadius: 10,
-            borderColor: MacAssistantUI.Color.hairline,
-            borderWidth: 1
-        )
-
-        let scrollView = NSScrollView()
-        scrollView.drawsBackground = false
-        scrollView.hasVerticalScroller = true
-        scrollView.hasHorizontalScroller = false
-        scrollView.borderType = .noBorder
-        scrollView.autohidesScrollers = true
-        scrollView.translatesAutoresizingMaskIntoConstraints = false
-
-        let textView = NSTextView()
-        textView.isEditable = false
-        textView.isSelectable = true
-        textView.drawsBackground = false
-        textView.textContainerInset = NSSize(width: 18, height: 16)
-        textView.textContainer?.lineFragmentPadding = 0
-        textView.textContainer?.widthTracksTextView = true
-        textView.isHorizontallyResizable = false
-        textView.isVerticallyResizable = true
-        textView.autoresizingMask = [.width]
-        textView.minSize = NSSize(width: 0, height: scrollView.contentSize.height)
-        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-        textView.textContainer?.containerSize = NSSize(
-            width: scrollView.contentSize.width,
-            height: CGFloat.greatestFiniteMagnitude
-        )
-        textView.textStorage?.setAttributedString(textPreviewAttributedString(text: text, item: item))
-        scrollView.documentView = textView
-
-        card.addSubview(scrollView)
-        NSLayoutConstraint.activate([
-            scrollView.leadingAnchor.constraint(equalTo: card.leadingAnchor),
-            scrollView.trailingAnchor.constraint(equalTo: card.trailingAnchor),
-            scrollView.topAnchor.constraint(equalTo: card.topAnchor),
-            scrollView.bottomAnchor.constraint(equalTo: card.bottomAnchor)
-        ])
-        return card
-    }
-
-    private func textPreviewAttributedString(text: String, item: ClipboardHistoryItem) -> NSAttributedString {
-        let normalized = normalizedPreviewText(text)
-        let codeLike = isCodeLikePreviewText(normalized, item: item)
-        if !codeLike, let richText = richTextPreviewAttributedString(for: item) {
-            return readablePreviewAttributedString(
-                richText,
-                defaultFont: textPreviewFont(codeLike: false),
-                lineSpacing: 4,
-                paragraphSpacing: 8
-            )
-        }
-
-        return readablePreviewAttributedString(
-            NSAttributedString(string: normalized),
-            defaultFont: textPreviewFont(codeLike: codeLike),
-            lineSpacing: codeLike ? 2 : 4,
-            paragraphSpacing: codeLike ? 4 : 8
-        )
+        return scrollView
     }
 
     private func readablePreviewAttributedString(
@@ -1804,38 +1709,6 @@ final class ClipboardHistoryWindowController: NSWindowController, QLPreviewPanel
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private func isCodeLikePreviewText(_ text: String, item: ClipboardHistoryItem) -> Bool {
-        let lowerTypes = item.metadata.pasteboardTypes.map { $0.lowercased() }
-        if lowerTypes.contains(where: { $0.contains("html") || $0.contains("rtf") }) {
-            return false
-        }
-
-        let sample = String(text.prefix(1200))
-        let codeSignals = [
-            "import ",
-            "func ",
-            "class ",
-            "struct ",
-            "let ",
-            "var ",
-            "=>",
-            "</",
-            "{",
-            "}",
-            ";"
-        ]
-        return codeSignals.filter { sample.contains($0) }.count >= 2
-    }
-
-    private func previewText(from url: URL, item: ClipboardHistoryItem) -> String? {
-        if let text = try? String(contentsOf: url, encoding: .utf8), !text.isEmpty {
-            let normalized = normalizedPreviewText(text)
-            return normalized.isEmpty ? nil : normalized
-        }
-        let fallback = normalizedPreviewText(item.plainText)
-        return fallback.isEmpty ? nil : fallback
     }
 
     private func installQuickLookKeyMonitor() {
