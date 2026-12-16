@@ -13,6 +13,20 @@ final class ArchiveActionExecutorTests: XCTestCase {
         try super.tearDownWithError()
     }
 
+    func testDefaultZipCompressionCreatesUnencryptedEntries() throws {
+        let root = try makeTemporaryDirectory()
+        let source = root.appendingPathComponent("sample.txt")
+        try "sample".write(to: source, atomically: true, encoding: .utf8)
+
+        try ArchiveActionExecutor().compressZip(urls: [source])
+
+        let archives = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+        let archive = try XCTUnwrap(archives.first { $0.pathExtension == "zip" })
+        let entries = try ArchiveEngine().list(archive)
+        let entry = try XCTUnwrap(entries.first { $0.path == "sample.txt" })
+        XCTAssertFalse(entry.isEncrypted)
+    }
+
     func testSmartExtractZipWithoutDirectoryEntries() throws {
         let root = try makeTemporaryDirectory()
         let sourceRoot = root.appendingPathComponent("source", isDirectory: true)
@@ -236,6 +250,35 @@ final class ArchiveActionExecutorTests: XCTestCase {
         lock.unlock()
         XCTAssertEqual(captured.last, 1)
         XCTAssertTrue(captured.contains(0.42))
+    }
+
+    func testParentRelativeCompletionLinkInCompressedTar() throws {
+        let root = try makeTemporaryDirectory()
+        let fm = FileManager.default
+        let archive: URL
+        let linkName: String
+        let target: String
+        if let sample = ProcessInfo.processInfo.environment["MACTOOL_SPLASH_TEST_BOTTLE"] {
+            archive = URL(fileURLWithPath: sample)
+            linkName = "splash/1.7.8/etc/bash_completion.d/splash"
+            target = "../../libexec/install/completions/splash.bash"
+        } else {
+            archive = root.appendingPathComponent("sample.tar.gz")
+            linkName = "sample/etc/bash_completion.d/splash"
+            target = "../../libexec/splash.bash"
+            let link = root.appendingPathComponent(linkName)
+            let lib = root.appendingPathComponent("sample/libexec")
+            try fm.createDirectory(at: link.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try fm.createDirectory(at: lib, withIntermediateDirectories: true)
+            try Data("completion".utf8).write(to: lib.appendingPathComponent("splash.bash"))
+            try fm.createSymbolicLink(atPath: link.path, withDestinationPath: target)
+            try runTool(name: "tar", arguments: ["-czf", archive.path, "sample"], currentDirectory: root)
+        }
+        let dest = root.appendingPathComponent("output")
+        try ArchiveEngine().extract(.init(archiveURL: archive, destinationURL: dest, paths: nil, password: nil))
+        let link = dest.appendingPathComponent(linkName)
+        XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: link.path), target)
+        XCTAssertFalse(try Data(contentsOf: link).isEmpty)
     }
 
     func testArchiveEngineRejectsTraversalAndEscapingSymlinks() {

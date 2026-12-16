@@ -43,9 +43,11 @@ final class MenuBarController {
     }
 
     func rebuildMenu() {
-        statusItem.button?.title = ""
-        statusItem.button?.toolTip = statusSummary()
         let menu = NSMenu()
+        let summary = NSMenuItem(title: statusSummary(), action: nil, keyEquivalent: "")
+        summary.isEnabled = false
+        menu.addItem(summary)
+        menu.addItem(.separator())
 
         menu.addItem(actionItem("打开剪贴板历史", #selector(openClipboardHistory), nil))
         menu.addItem(settingsPageItem("系统概览", .systemOverview))
@@ -80,7 +82,7 @@ final class MenuBarController {
         button.title = ""
         button.image = statusIcon()
         button.imagePosition = .imageOnly
-        button.toolTip = statusSummary()
+        button.setAccessibilityLabel("Mac助手")
     }
 
     private func statusIcon() -> NSImage? {
