@@ -13,6 +13,9 @@ jobs:
   build-dmg:
     name: Build macOS DMG
     runs-on: macos-15
+    # Match CI so the shipped app includes the macOS 26+ glass code.
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
     permissions:
       contents: write
       pages: write
