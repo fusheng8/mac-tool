@@ -671,13 +671,21 @@ final class InteractionTests: XCTestCase {
 
     @MainActor
     func testAuxiliaryWindows() async throws {
+        func trace(_ step: String) {
+            guard ProcessInfo.processInfo.environment["CI"] != nil else { return }
+            FileHandle.standardError.write(Data("AppKit test — \(step)\n".utf8))
+        }
+        trace("prepare fixture")
         let (store, clipboard) = try await fixture()
         let file = try XCTUnwrap(Bundle.module.url(forResource: "rar-legacy-v2.rar", withExtension: nil, subdirectory: "Fixtures"))
+        trace("create browser")
         let browser = try ArchiveBrowserWindowController(archiveURL: file)
+        trace("create progress window")
         let progress = ContextMenuProgressWindowController()
         progress.update(detail: "正在解压项目文档", fractionCompleted: 0.64)
         let usage = PortUsage(port: 8080, protocolName: "TCP", endpoint: "127.0.0.1:8080", pid: 999999,
                               command: "example", user: "mac", executablePath: "/usr/bin/example", bundlePath: nil, processIdentity: nil)
+        trace("create controllers")
         let controllers: [(String, NSWindowController)] = [
             ("browser", browser),
             ("options", ArchiveCompressionOptionsWindowController(urls: [file], config: .defaultValue,
@@ -689,21 +697,25 @@ final class InteractionTests: XCTestCase {
             ("detail", PortDetailWindowController(usage: usage, manager: PortManager()))
         ]
         for (name, controller) in controllers {
+            trace("layout " + name)
             let window = try XCTUnwrap(controller.window)
             if name == "browser" { window.setContentSize(window.minSize) }
             try checkMaterial(in: window)
             try capture(window, name)
         }
+        trace("permission guide")
         let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 318, height: 184),
                             styleMask: [.titled, .closable], backing: .buffered, defer: false)
         MacGlassSurface.installPanel(in: panel, content: PermissionGuidePanelView(pane: .accessibility, appURL: Bundle.main.bundleURL))
         try checkMaterial(in: panel)
         try capture(panel, "permission")
+        trace("clipboard preview")
         let history = ClipboardHistoryWindowController(controller: clipboard)
         panel.setContentSize(NSSize(width: 540, height: 410))
         panel.contentView = history.makePreviewContentView(for: try XCTUnwrap(clipboard.history.first), url: file)
         try checkMaterial(in: panel)
         try capture(panel, "preview")
+        trace("finished previews")
     }
 
     @MainActor

@@ -165,6 +165,8 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
     <string>1</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
+    <key>NSCameraUseContinuityCameraDeviceType</key>
+    <true/>
     <key>NSCameraUsageDescription</key>
     <string>仅在开发者工具中选择摄像录制并授权后，使用摄像头拍摄本地照片或视频。</string>
     <key>NSMicrophoneUsageDescription</key>

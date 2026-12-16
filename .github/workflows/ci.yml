@@ -33,7 +33,27 @@ jobs:
       - name: Build with warnings as errors
         run: swift build -Xswiftc -warnings-as-errors
       - name: Test with coverage
+        id: tests
         run: swift test --enable-code-coverage -Xswiftc -warnings-as-errors
+      - name: Show XCTest crash frames
+        if: failure() && steps.tests.outcome == 'failure'
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, time
+          folder = pathlib.Path.home() / "Library/Logs/DiagnosticReports"
+          for _ in range(5):
+              reports = list(folder.glob("xctest*.ips"))
+              if reports:
+                  break
+              time.sleep(1)
+          if reports:
+              report = max(reports, key=lambda p: p.stat().st_mtime)
+              data = json.loads(report.read_text().split("\n", 1)[1])
+              for thread in data.get("threads", []):
+                  if thread.get("triggered"):
+                      for frame in thread.get("frames", [])[:40]:
+                          print("XCTest frame", frame.get("symbol", frame.get("imageOffset")))
+          PY
       - name: Enforce coverage thresholds
         run: scripts/check_coverage.sh
       - name: Build arm64 Release app

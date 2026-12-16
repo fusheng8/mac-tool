@@ -146,15 +146,113 @@ final class DeveloperToolTests: XCTestCase {
     func testQRCodeIsReadable() throws {
         let detector = try XCTUnwrap(
             CIDetector(
-                ofType: CIDetectorTypeQRCode, context: nil, options: [CIDetectorAccuracy: CIDetectorAccuracyHigh]))
+                ofType: CIDetectorTypeQRCode, context: CIContext(options: [.useSoftwareRenderer: true]),
+                options: [CIDetectorAccuracy: CIDetectorAccuracyHigh]))
         for id in ["qr", "wifi"] {
             var job = NativeTool(id)
             job.options["密码"] = "a;b"
-            let image = try XCTUnwrap(CIImage(data: XCTUnwrap(job.run().preview)))
-            let code = try XCTUnwrap(detector.features(in: image).first as? CIQRCodeFeature)
-            XCTAssertEqual(code.messageString, id == "qr" ? job.input : "WIFI:T:WPA;S:Wi-Fi;P:a\\;b;H:false;;")
+            job.options["像素宽度"] = "640"
+            let png = try XCTUnwrap(job.run().preview)
+            let image = try XCTUnwrap(CIImage(data: png))
+            let expected = id == "qr" ? job.input : "WIFI:T:WPA;S:Wi-Fi;P:a\\;b;H:false;;"
+            // Read the actual PNG payload even when the VM has no hardware barcode detector.
+            XCTAssertEqual(try decodeFixtureQR(png), expected)
+            if let code = detector.features(in: image).first as? CIQRCodeFeature {
+                XCTAssertEqual(code.messageString, expected)
+            }
             job.action = 1
             XCTAssertTrue(try job.run().text.hasPrefix("<svg"))
+        }
+    }
+
+    // These fixtures are single-block QR versions 2 and 3, level M.
+    // Read the format mask and traverse data columns independently of the renderer.
+    private func decodeFixtureQR(_ png: Data) throws -> String {
+        let source = try XCTUnwrap(CGImageSourceCreateWithData(png as CFData, nil))
+        let image = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        let width = image.width
+        let context = try XCTUnwrap(
+            CGContext(
+                data: nil, width: width, height: width,
+                bitsPerComponent: 8, bytesPerRow: width, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0))
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: width))
+        let pixels = try XCTUnwrap(context.data).assumingMemoryBound(to: UInt8.self)
+        let border = try XCTUnwrap((0..<width * width).first { pixels[$0] < 128 }) % width
+        let end = try XCTUnwrap((border..<width).first { pixels[border * width + $0] >= 128 })
+        let scale = (end - border) / 7
+        guard scale > 0 else { throw ToolIssue("Invalid QR finder") }
+        let n = (width - 2 * border) / scale
+        guard [25, 29].contains(n) else { throw ToolIssue("Unexpected QR size \(n)") }
+        func dark(_ x: Int, _ y: Int) -> Bool {
+            pixels[(border + y * scale + scale / 2) * width + border + x * scale + scale / 2] < 128
+        }
+        var format = 0
+        for x in [0, 1, 2, 3, 4, 5, 7, 8] { format = format * 2 + (dark(x, 8) ? 1 : 0) }
+        for y in [7, 5, 4, 3, 2, 1, 0] { format = format * 2 + (dark(8, y) ? 1 : 0) }
+        let decoded = format ^ 0x5412
+        XCTAssertEqual(decoded >> 13, 0)
+        let mask = (decoded >> 10) & 7
+        func invert(_ x: Int, _ y: Int) -> Bool {
+            let product = x * y
+            switch mask {
+            case 0: return (x + y) % 2 == 0
+            case 1: return y % 2 == 0
+            case 2: return x % 3 == 0
+            case 3: return (x + y) % 3 == 0
+            case 4: return (y / 2 + x / 3) % 2 == 0
+            case 5: return product % 2 + product % 3 == 0
+            case 6: return (product % 2 + product % 3) % 2 == 0
+            default: return ((x + y) % 2 + product % 3) % 2 == 0
+            }
+        }
+        var bits = [Int]()
+        var right = n - 1
+        var up = true
+        while right > 0 {
+            if right == 6 { right -= 1 }
+            for line in 0..<n {
+                let y = up ? n - 1 - line : line
+                for x in [right, right - 1] {
+                    if x == 6 || y == 6 || (x < 9 && y < 9) || (x >= n - 8 && y < 9)
+                        || (y >= n - 8 && x < 9) || (abs(x - n + 7) <= 2 && abs(y - n + 7) <= 2)
+                    {
+                        continue
+                    }
+                    bits.append(dark(x, y) != invert(x, y) ? 1 : 0)
+                }
+            }
+            up.toggle()
+            right -= 2
+        }
+        var cursor = 0
+        func read(_ count: Int) throws -> Int {
+            guard cursor + count <= bits.count else { throw ToolIssue("QR payload truncated") }
+            defer { cursor += count }
+            return bits[cursor..<cursor + count].reduce(0) { $0 * 2 + $1 }
+        }
+        let symbols = Array("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:".utf8)
+        var payload = [UInt8]()
+        while true {
+            switch try read(4) {
+            case 0: return String(decoding: payload, as: UTF8.self)
+            case 2:
+                let count = try read(9)
+                for _ in 0..<(count / 2) {
+                    let pair = try read(11)
+                    guard pair < 45 * 45 else { throw ToolIssue("Invalid QR pair") }
+                    payload.append(symbols[pair / 45])
+                    payload.append(symbols[pair % 45])
+                }
+                if count % 2 == 1 {
+                    let last = try read(6)
+                    guard last < 45 else { throw ToolIssue("Invalid QR symbol") }
+                    payload.append(symbols[last])
+                }
+            case 4:
+                let count = try read(8)
+                for _ in 0..<count { payload.append(UInt8(try read(8))) }
+            default: throw ToolIssue("Unexpected QR encoding")
+            }
         }
     }
 

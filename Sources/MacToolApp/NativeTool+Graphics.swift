@@ -91,10 +91,15 @@ extension NativeTool {
         let full = side + 2 * margin
         guard side > 0, full <= size else { throw ToolIssue("请增大图片宽度") }
         var mask = [UInt8](repeating: 0, count: side * side)
-        let context = CIContext()
+        // The source is a small module grid. Software rendering also works on
+        // headless Macs without a Metal-backed image context.
+        let context = CIContext(options: [.useSoftwareRenderer: true])
         context.render(
             qr, toBitmap: &mask, rowBytes: side, bounds: qr.extent, format: .L8,
             colorSpace: CGColorSpaceCreateDeviceGray())
+        guard mask.contains(where: { $0 < 128 }), mask.contains(where: { $0 >= 128 }) else {
+            throw ToolIssue("二维码渲染失败")
+        }
         let scale = size / full
         let origin = (size - side * scale) / 2
         guard
