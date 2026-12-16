@@ -1,12 +1,14 @@
 import Foundation
 
 enum ControlCenterRoute: String, CaseIterable, Codable {
-    case overview, clipboard, archive, finder, displays, ports, uninstall, preferences
+    case overview, tools, activity, clipboard, archive, finder, displays, ports, uninstall, preferences
 
     var title: String {
         switch self {
+        case .tools: return "工具"
+        case .activity: return "活动"
         case .overview: return "概览"
-        case .clipboard: return "剪贴板"
+        case .clipboard: return "剪贴板设置"
         case .archive: return "压缩与解压"
         case .finder: return "Finder 右键菜单"
         case .displays: return "显示器"
@@ -18,12 +20,14 @@ enum ControlCenterRoute: String, CaseIterable, Codable {
 
     var symbolName: String {
         switch self {
+        case .tools: return "square.grid.2x2"
+        case .activity: return "waveform.path.ecg"
         case .overview: return "rectangle.grid.2x2"
         case .clipboard: return "doc.on.clipboard"
         case .archive: return "archivebox"
         case .finder: return "folder"
         case .displays: return "display"
-        case .ports: return "network"
+        case .ports: return "point.3.connected.trianglepath.dotted"
         case .uninstall: return "trash"
         case .preferences: return "gearshape"
         }
@@ -31,6 +35,8 @@ enum ControlCenterRoute: String, CaseIterable, Codable {
 
     private var keywords: String {
         switch self {
+        case .tools: return "常用工具 tools"
+        case .activity: return "运行时间 活动监视器 activity uptime"
         case .overview: return "系统概览 电脑 信息 状态 本机 负载 内存 磁盘 cpu system overview load memory disk status"
         case .clipboard: return "剪切 复制 粘贴 收藏 历史 快捷键 暂停 记录 隐私 clipboard paste"
         case .archive: return "压缩 解压 归档 zip tar rar 7z archive extract compress"

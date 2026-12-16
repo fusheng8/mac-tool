@@ -98,6 +98,9 @@ final class ArchiveCompressionOptionsWindowController: NSWindowController, NSWin
                 return true
             }
         }
+        MacMotion.replaceContent(hintLabel)
+        if passwordField.isEnabled != selectedFormat.supportsCompressionPassword { MacMotion.replaceContent(passwordField) }
+        if compressionLevelSlider.isEnabled != selectedFormat.supportsCompressionLevel { MacMotion.replaceContent(compressionLevelSlider) }
         passwordField.isEnabled = selectedFormat.supportsCompressionPassword
 
         wrapFolderCheckbox.state = urls.count > 1 ? .on : .off
@@ -190,6 +193,9 @@ final class ArchiveCompressionOptionsWindowController: NSWindowController, NSWin
     }
 
     @objc private func formatChanged() {
+        MacMotion.replaceContent(hintLabel)
+        if passwordField.isEnabled != selectedFormat.supportsCompressionPassword { MacMotion.replaceContent(passwordField) }
+        if compressionLevelSlider.isEnabled != selectedFormat.supportsCompressionLevel { MacMotion.replaceContent(compressionLevelSlider) }
         passwordField.isEnabled = selectedFormat.supportsCompressionPassword
         if !passwordField.isEnabled {
             passwordField.text = ""
@@ -212,6 +218,8 @@ final class ArchiveCompressionOptionsWindowController: NSWindowController, NSWin
         guard !finished, createButton.isEnabled else { return }
         let name = nameField.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else {
+            nameField.focusForEditing(selectAll: true)
+            MacMotion.invalidInput(nameField)
             NSSound.beep()
             return
         }

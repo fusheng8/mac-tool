@@ -3,12 +3,13 @@ import Foundation
 
 final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelegate {
     private enum ColumnID {
-        static let favorite = NSUserInterfaceItemIdentifier("favorite")
+        static let disclosure = NSUserInterfaceItemIdentifier("disclosure")
         static let port = NSUserInterfaceItemIdentifier("port")
         static let proto = NSUserInterfaceItemIdentifier("protocol")
         static let app = NSUserInterfaceItemIdentifier("app")
         static let pid = NSUserInterfaceItemIdentifier("pid")
         static let endpoint = NSUserInterfaceItemIdentifier("endpoint")
+        static let details = NSUserInterfaceItemIdentifier("details")
         static let path = NSUserInterfaceItemIdentifier("path")
     }
 
@@ -95,12 +96,16 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
     private var sortAscending = true
 
     private let searchField = MacSearchField()
-    private let protocolSelect = MacSelectControl()
+    private let protocols = MacPillSelector(["全部", "TCP", "UDP"], grouped: false)
+    private let favorites = MacIconButton(symbolName: "star")
+    private var favoritesOnly = false
+    private var expandedRow: Int?
+    private let counts = MacAssistantUI.title("", size: 15, weight: .regular)
     private let scopeSelect = MacSelectControl()
     private let sortSelect = MacSelectControl()
     private let refreshButton = MacIconButton(symbolName: "arrow.clockwise")
     private let statusLabel = NSTextField(labelWithString: "")
-    private let tableView = NSTableView()
+    private let tableView = MacActionTableView()
     private let scrollView = NSScrollView()
     private let tableHeaderView = PortTableHeaderView()
     private static let favoritePortsKey = "PortManagementView.favoritePorts"
@@ -127,7 +132,8 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
     }
 
     func find(port: Int) {
-        protocolSelect.selectedIndex = 0
+        protocols.selection = 0
+        setFavoritesOnly(false)
         scopeSelect.selectedIndex = 0
         protocolFilter = .all
         scopeFilter = .all
@@ -143,7 +149,7 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
         let root = NSStackView()
         root.orientation = .vertical
         root.alignment = .leading
-        root.spacing = 12
+        root.spacing = 18
         root.translatesAutoresizingMaskIntoConstraints = false
         addSubview(root)
 
@@ -168,13 +174,13 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
     private(set) lazy var pageActions: NSView = {
         statusLabel.lineBreakMode = .byTruncatingTail
         statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        statusLabel.font = .systemFont(ofSize: 12)
+        statusLabel.font = .systemFont(ofSize: 14)
         statusLabel.textColor = .secondaryLabelColor
         statusLabel.alignment = .left
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        searchField.placeholder = "端口、应用、PID 或路径"
-        searchField.toolTip = "输入 :8080 精确查找端口。双击结果查看进程详情。"
+        searchField.placeholder = "搜索端口、进程、PID 或路径"
+        searchField.toolTip = "输入 :8080 精确查找端口。单击展开，右键复制，点击详情查看进程。"
         searchField.onKeyCommand = { [weak self] event in
             guard let self, [36,76].contains(event.keyCode), !self.isLoading, self.filteredUsages.count == 1 else { return false }
             self.showDetails(for: self.filteredUsages[0])
@@ -183,7 +189,6 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
         searchField.onChange = { [weak self] _ in
             self?.applyFilter()
         }
-        searchField.widthAnchor.constraint(equalToConstant: 264).isActive = true
 
         refreshButton.target = self
         refreshButton.action = #selector(refreshAction)
@@ -192,7 +197,8 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
         refreshButton.tintColor = .labelColor
         searchField.setAccessibilityLabel(searchField.placeholder)
         statusLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 184).isActive = true
-        let actions = NSStackView(views: [statusLabel, searchField, MacGlassSurface(refreshButton, placement: .action)])
+        counts.textColor = .secondaryLabelColor
+        let actions = NSStackView(views: [statusLabel, MacGlassSurface(refreshButton, placement: .action)])
         actions.spacing = 10
         actions.alignment = .centerY
         return actions
@@ -202,59 +208,53 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
         let toolbar = LayerBackedView()
         toolbar.heightAnchor.constraint(equalToConstant: 34).isActive = true
 
-        configureSelect(protocolSelect, titles: ProtocolFilter.allCases.map(\.title), action: #selector(protocolFilterChanged))
         configureSelect(scopeSelect, titles: ScopeFilter.allCases.map(\.title), action: #selector(scopeFilterChanged))
         configureSelect(sortSelect, titles: SortField.allCases.map { "按\($0.title)" }, action: #selector(sortFieldChanged))
+        protocols.selection = 0
+        protocols.onSelect = { [weak self] index in
+            self?.protocols.selection = index
+            self?.protocolFilter = ProtocolFilter(rawValue: index) ?? .all
+            self?.applyFilter()
+            if let self { MacMotion.appear(self.scrollView, y: 4, duration: 0.14) }
+        }
+        favorites.target = self
+        favorites.action = #selector(filterFavorites)
+        favorites.style = .subtle
+        setFavoritesOnly(false)
 
-        let filterLabel = smallLabel("筛选")
-
-        let help = MacAssistantUI.caption("双击查看进程详情", size: 11)
-        toolbar.addSubview(help)
-        help.trailingAnchor.constraint(equalTo: toolbar.trailingAnchor, constant: -16).isActive = true
-        help.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor).isActive = true
-        let filterStack = NSStackView(views: [
-            filterLabel,
-            protocolSelect,
-            scopeSelect,
-            separatorDot(),
-            sortSelect
-        ])
-        filterStack.orientation = .horizontal
-        filterStack.alignment = .centerY
-        filterStack.spacing = 8
-        filterStack.translatesAutoresizingMaskIntoConstraints = false
-
-        toolbar.addSubview(filterStack)
-
+        let controls = NSStackView(views: [scopeSelect, sortSelect, protocols, favorites])
+        controls.spacing = 12
+        controls.translatesAutoresizingMaskIntoConstraints = false
+        toolbar.addSubview(controls)
+        toolbar.addSubview(searchField)
         NSLayoutConstraint.activate([
-            filterStack.leadingAnchor.constraint(equalTo: toolbar.leadingAnchor, constant: 2),
-            filterStack.trailingAnchor.constraint(lessThanOrEqualTo: toolbar.trailingAnchor, constant: -12),
-            filterStack.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
-
-            protocolSelect.widthAnchor.constraint(equalToConstant: 112),
-            scopeSelect.widthAnchor.constraint(equalToConstant: 126),
-            sortSelect.widthAnchor.constraint(equalToConstant: 102)
+            controls.trailingAnchor.constraint(equalTo: toolbar.trailingAnchor, constant: -8),
+            controls.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
+            searchField.leadingAnchor.constraint(equalTo: toolbar.leadingAnchor, constant: 8),
+            searchField.trailingAnchor.constraint(equalTo: controls.leadingAnchor, constant: -28),
+            searchField.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
+            protocols.widthAnchor.constraint(equalToConstant: 228),
+            protocols.heightAnchor.constraint(equalToConstant: 32),
+            scopeSelect.widthAnchor.constraint(equalToConstant: 124),
+            sortSelect.widthAnchor.constraint(equalToConstant: 112)
         ])
-
         return toolbar
     }
 
-    private func smallLabel(_ text: String) -> NSTextField {
-        let label = NSTextField(labelWithString: text)
-        label.font = .systemFont(ofSize: 12, weight: .semibold)
-        label.textColor = .secondaryLabelColor
-        label.translatesAutoresizingMaskIntoConstraints = false
-        return label
+    var summary: NSView { counts }
+
+    private func setFavoritesOnly(_ enabled: Bool) {
+        favoritesOnly = enabled
+        favorites.symbolName = enabled ? "star.fill" : "star"
+        favorites.tintColor = enabled ? .systemOrange : .labelColor
+        favorites.toolTip = enabled ? "显示全部端口" : "仅显示常用端口"
+        favorites.setAccessibilityLabel(favorites.toolTip)
     }
 
-    private func separatorDot() -> NSView {
-        let dot = LayerBackedView(
-            backgroundColor: MacAssistantUI.Color.separator,
-            cornerRadius: 1.5
-        )
-        dot.widthAnchor.constraint(equalToConstant: 3).isActive = true
-        dot.heightAnchor.constraint(equalToConstant: 3).isActive = true
-        return dot
+    @objc private func filterFavorites() {
+        setFavoritesOnly(!favoritesOnly)
+        applyFilter()
+        MacMotion.appear(scrollView, y: 4, duration: 0.14)
     }
 
     private func configureSelect(_ select: MacSelectControl, titles: [String], action: Selector) {
@@ -266,12 +266,7 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
     }
 
     private func tableContainer() -> NSView {
-        let container = LayerBackedView(
-            backgroundColor: MacAssistantUI.Color.card,
-            cornerRadius: 14,
-            borderColor: MacAssistantUI.Color.hairline,
-            borderWidth: 1
-        )
+        let container = LayerBackedView(backgroundColor: MacAssistantUI.Color.card, cornerRadius: 18)
         tableHeaderView.translatesAutoresizingMaskIntoConstraints = false
         tableHeaderView.onColumnClick = { [weak self] identifier in
             self?.sortByHeader(identifier: identifier)
@@ -281,7 +276,8 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
         tableView.delegate = self
         tableView.dataSource = self
         tableView.headerView = nil
-        tableView.rowHeight = 48
+        tableView.rowHeight = 54
+        tableView.style = .plain
         tableView.usesAlternatingRowBackgroundColors = false
         tableView.gridStyleMask = []
         tableView.gridColor = MacAssistantUI.Color.hairline
@@ -291,15 +287,18 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
         tableView.allowsMultipleSelection = false
         tableView.intercellSpacing = NSSize(width: 0, height: 3)
         tableView.target = self
-        tableView.doubleAction = #selector(showSelectedPortDetails)
+        tableView.action = #selector(toggleSelectedPort)
+        tableView.rowMenu = { [weak self] in self?.portMenu(row: $0) }
+        tableView.openRow = { [weak self] in self?.showRow($0) }
 
-        addColumn(identifier: ColumnID.favorite, title: "常用", width: 54)
+        addColumn(identifier: ColumnID.disclosure, title: "", width: 48)
         addColumn(identifier: ColumnID.port, title: "端口", width: 70, sortField: .port)
         addColumn(identifier: ColumnID.proto, title: "协议", width: 62, sortField: .proto)
         addColumn(identifier: ColumnID.app, title: "应用", width: 130, sortField: .app)
-        addColumn(identifier: ColumnID.pid, title: "PID", width: 70, sortField: .pid)
         addColumn(identifier: ColumnID.endpoint, title: "监听地址", width: 150, sortField: .endpoint)
+        addColumn(identifier: ColumnID.pid, title: "PID", width: 70, sortField: .pid)
         addColumn(identifier: ColumnID.path, title: "路径", width: 240, sortField: .path)
+        addColumn(identifier: ColumnID.details, title: "操作", width: 84)
         updateSortDescriptors()
 
         scrollView.documentView = tableView
@@ -366,9 +365,8 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
             let result = Result { try self.manager.listListeningPorts() }
             DispatchQueue.main.async { [self] in
                 self.isLoading = false
-                self.refreshButton.spinOnce { [weak self] in
-                    self?.refreshButton.isEnabled = true
-                }
+                self.refreshButton.spinOnce()
+                self.refreshButton.isEnabled = true
 
                 switch result {
                 case .success(let usages):
@@ -378,15 +376,17 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
                     self.refreshError = error.localizedDescription
                 }
                 self.applyFilter()
+                if !self.filteredUsages.isEmpty { MacMotion.appear(self.scrollView, y: 5) }
             }
         }
     }
 
     private func applyFilter() {
+        expandedRow = nil
         let query = searchField.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let exact = query.hasPrefix(":") ? ControlCenterRoute.portNumber(query) : nil
         filteredUsages = usages
-            .filter { protocolFilter.includes($0) }
+            .filter { protocolFilter.includes($0) && (!favoritesOnly || favoritePorts.contains($0.port)) }
             .filter { scopeFilter.includes($0) }
             .filter { usage in
                 if let exact { return usage.port == exact }
@@ -404,6 +404,9 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
                     favoritePorts.contains(usage.port) ? "常用 收藏 favorite" : ""
                 ].contains { $0.lowercased().contains(query) }
             }
+        let tcp = usages.lazy.filter { $0.protocolName == "TCP" }.count
+        let udp = usages.lazy.filter { $0.protocolName == "UDP" }.count
+        counts.stringValue = usages.isEmpty ? "" : "\(usages.count)      TCP \(tcp)   ·   UDP \(udp)"
         sortFilteredUsages()
         updateColumnWidths()
         tableView.reloadData()
@@ -413,6 +416,7 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
         // A background refresh can finish after navigation. Keep its error on
         // this page and preserve it across filter edits until the next retry.
         if let refreshError {
+            if statusLabel.stringValue != "查询失败" { MacMotion.invalidInput(statusLabel) }
             statusLabel.stringValue = "查询失败"
             statusLabel.toolTip = refreshError
             placeholder.toolTip = refreshError
@@ -432,6 +436,8 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
 
     private func sortFilteredUsages() {
         filteredUsages.sort { lhs, rhs in
+            let favorite = favoritePorts.contains(lhs.port)
+            if favorite != favoritePorts.contains(rhs.port) { return favorite }
             let result: ComparisonResult
             switch sortField {
             case .port:
@@ -462,11 +468,6 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
     }
 
     private func tieBreak(_ lhs: PortUsage, _ rhs: PortUsage) -> Bool {
-        let lhsFavorite = favoritePorts.contains(lhs.port)
-        let rhsFavorite = favoritePorts.contains(rhs.port)
-        if lhsFavorite != rhsFavorite {
-            return lhsFavorite
-        }
         if lhs.port != rhs.port {
             return lhs.port < rhs.port
         }
@@ -483,17 +484,19 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
         let contentWidth = scrollView.contentSize.width > 0 ? scrollView.contentSize.width : bounds.width - 16
         guard contentWidth >= 500 else { return }
         let tableWidth = floor(contentWidth)
-        let favoriteWidth: CGFloat = 54
-        let portWidth: CGFloat = 72
-        let protoWidth: CGFloat = 72
-        let pidWidth: CGFloat = 76
-        let flexible = tableWidth - favoriteWidth - portWidth - protoWidth - pidWidth
-        let showPath = tableWidth >= 750
+        let disclosureWidth: CGFloat = 48
+        let portWidth: CGFloat = 96
+        let protoWidth: CGFloat = 90
+        let pidWidth: CGFloat = 97
+        let detailsWidth: CGFloat = 99
+        let flexible = tableWidth - detailsWidth - disclosureWidth - portWidth - protoWidth - pidWidth
+        let showPath = tableWidth >= 1210
         let appWidth = floor(flexible * (showPath ? 0.30 : 0.44))
         let endpointWidth = showPath ? floor(flexible * 0.34) : flexible - appWidth
         let pathWidth = flexible - appWidth - endpointWidth
         let widths: [NSUserInterfaceItemIdentifier: CGFloat] = [
-            ColumnID.favorite: favoriteWidth,
+            ColumnID.details: detailsWidth,
+            ColumnID.disclosure: disclosureWidth,
             ColumnID.port: portWidth,
             ColumnID.proto: protoWidth,
             ColumnID.app: appWidth,
@@ -513,7 +516,7 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
                 identifier: column.identifier,
                 title: headerTitle(for: column.identifier),
                 width: column.width,
-                centered: column.identifier == ColumnID.favorite || column.identifier == ColumnID.proto
+                centered: [ColumnID.details, ColumnID.disclosure, ColumnID.proto].contains(column.identifier)
             )
         }
 
@@ -528,8 +531,9 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
         let title: String
         let field: SortField?
         switch identifier {
-        case ColumnID.favorite:
-            title = "常用"
+        case ColumnID.details: return "操作"
+        case ColumnID.disclosure:
+            title = ""
             field = nil
         case ColumnID.port:
             title = "端口"
@@ -538,7 +542,7 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
             title = "协议"
             field = .proto
         case ColumnID.app:
-            title = "应用"
+            title = "进程"
             field = .app
         case ColumnID.pid:
             title = "PID"
@@ -569,18 +573,39 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
         let usage = filteredUsages[row]
 
         switch identifier {
-        case ColumnID.favorite:
-            let button = PortFavoriteButton(port: usage.port, isFavorite: favoritePorts.contains(usage.port))
+        case ColumnID.details:
+            let button = MacTextButton(title: "详情  ›", role: .link)
             button.target = self
-            button.action = #selector(toggleFavoriteFromButton)
-            button.toolTip = favoritePorts.contains(usage.port) ? "取消常用端口 \(usage.port)" : "标记为常用端口 \(usage.port)"
+            button.action = #selector(detailsPressed(_:))
+            button.setAccessibilityLabel("查看端口 \(usage.port) 的进程详情")
             return centeredCell(button, leading: 0, trailing: 0, centerHorizontally: true)
+        case ColumnID.disclosure:
+            let icon = NSImageView()
+            icon.image = MacAssistantUI.symbol(expandedRow == row ? "chevron.down" : "chevron.right", pointSize: 12)
+            icon.contentTintColor = .secondaryLabelColor
+            return centeredCell(icon, leading: 0, trailing: 0, centerHorizontally: true)
         case ColumnID.port:
-            return textCell("\(usage.port)", weight: .bold, color: .labelColor)
+            let starred = favoritePorts.contains(usage.port)
+            let label = MacAssistantUI.title("\(usage.port)", size: 17)
+            if starred {
+                let star = NSImageView()
+                star.image = MacAssistantUI.symbol("star.fill", pointSize: 11)
+                star.contentTintColor = .systemOrange
+                return centeredCell(NSStackView(views: [label, star]), trailing: 0)
+            }
+            return centeredCell(label)
         case ColumnID.proto:
-            return badgeCell(usage.protocolName, tint: usage.protocolName == "TCP" ? MacAssistantUI.Color.blue : MacAssistantUI.Color.green)
+            return centeredCell(MacAssistantUI.title(usage.protocolName, size: 14, weight: .regular), centerHorizontally: true)
         case ColumnID.app:
-            let cell = textCell(usage.displayName, weight: .medium)
+            let icon = NSImageView()
+            icon.image = usage.bundlePath.map { NSWorkspace.shared.icon(forFile: $0) } ?? MacAssistantUI.symbol("terminal", pointSize: 18)
+            icon.imageScaling = .scaleProportionallyUpOrDown
+            icon.widthAnchor.constraint(equalToConstant: 24).isActive = true
+            icon.heightAnchor.constraint(equalToConstant: 24).isActive = true
+            let name = MacAssistantUI.title(usage.displayName, size: 15, weight: .medium)
+            name.lineBreakMode = .byTruncatingMiddle
+            name.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            let cell = centeredCell(NSStackView(views: [icon, name]))
             cell.toolTip = usage.displayPath
             return cell
         case ColumnID.pid:
@@ -597,12 +622,35 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
     }
 
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
-        PortTableRowView()
+        let view = PortTableRowView()
+        configureExpansion(view, row: row, animated: false)
+        return view
+    }
+
+    private func configureExpansion(_ view: PortTableRowView, row: Int, animated: Bool) {
+        view.detail?.removeFromSuperview()
+        if expandedRow == row, filteredUsages.indices.contains(row) {
+            let usage = filteredUsages[row]
+            let detail = PortInlineSummary(usage: usage) { [weak self] in
+                guard let self, self.filteredUsages.indices.contains(row), self.filteredUsages[row] == usage else { return nil }
+                return self.portMenu(row: row)
+            }
+            view.addSubview(detail)
+            view.detail = detail
+            NSLayoutConstraint.activate([
+                detail.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 28),
+                detail.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -18),
+                detail.topAnchor.constraint(equalTo: view.topAnchor, constant: 54),
+                detail.heightAnchor.constraint(equalToConstant: 60)
+            ])
+            if animated { MacMotion.appear(detail, y: -6) }
+        }
+        view.needsDisplay = true
     }
 
     private func textCell(_ text: String, weight: NSFont.Weight = .regular, color: NSColor = .labelColor) -> NSTableCellView {
         let label = NSTextField(labelWithString: text)
-        label.font = .systemFont(ofSize: 12, weight: weight)
+        label.font = .systemFont(ofSize: 14, weight: weight)
         label.textColor = color
         label.lineBreakMode = .byTruncatingMiddle
         label.maximumNumberOfLines = 1
@@ -613,11 +661,6 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
         return cell
     }
 
-    private func badgeCell(_ text: String, tint: NSColor) -> NSTableCellView {
-        let badge = PortBadgeView(title: text, tint: tint)
-        return centeredCell(badge, leading: 10, trailing: 10)
-    }
-
     private func centeredCell(_ contentView: NSView, leading: CGFloat = 10, trailing: CGFloat = 10, centerHorizontally: Bool = false) -> NSTableCellView {
         let cell = NSTableCellView()
         cell.translatesAutoresizingMaskIntoConstraints = false
@@ -625,7 +668,7 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
         cell.addSubview(contentView)
 
         var constraints = [
-            contentView.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
+            contentView.centerYAnchor.constraint(equalTo: cell.topAnchor, constant: 27),
             contentView.topAnchor.constraint(greaterThanOrEqualTo: cell.topAnchor, constant: 2),
             contentView.bottomAnchor.constraint(lessThanOrEqualTo: cell.bottomAnchor, constant: -2)
         ]
@@ -651,6 +694,7 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
         }
         sortField = field
         sortAscending = descriptor.ascending
+        MacMotion.replaceContent(scrollView)
         sortSelect.selectedIndex = SortField.allCases.firstIndex(of: field) ?? 0
         applyFilter()
     }
@@ -659,14 +703,10 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
         refresh()
     }
 
-    @objc private func protocolFilterChanged() {
-        protocolFilter = ProtocolFilter(rawValue: protocolSelect.selectedIndex) ?? .all
-        applyFilter()
-    }
-
     @objc private func scopeFilterChanged() {
         scopeFilter = ScopeFilter(rawValue: scopeSelect.selectedIndex) ?? .all
         applyFilter()
+        MacMotion.appear(scrollView, y: 4, duration: 0.14)
     }
 
     @objc private func sortFieldChanged() {
@@ -676,20 +716,87 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
         applyFilter()
     }
 
-    @objc private func toggleFavoriteFromButton(_ sender: PortFavoriteButton) {
-        toggleFavoritePort(sender.port)
+    @objc private func toggleSelectedPort() {
+        let column = tableView.clickedColumn
+        let row = tableView.clickedRow
+        guard filteredUsages.indices.contains(row), tableView.tableColumns.indices.contains(column),
+              tableView.tableColumns[column].identifier != ColumnID.details else { return }
+        toggleExpansion(at: row)
     }
 
-    @objc private func showSelectedPortDetails() {
-        let row = tableView.clickedRow >= 0 ? tableView.clickedRow : tableView.selectedRow
+    func toggleExpansion(at row: Int) {
         guard filteredUsages.indices.contains(row) else { return }
+        var changed = IndexSet(integer: row)
+        if let expandedRow { changed.insert(expandedRow) }
+        expandedRow = expandedRow == row ? nil : row
+        let animated = MacMotion.enabled(in: tableView)
+        for index in changed {
+            guard let view = tableView.rowView(atRow: index, makeIfNecessary: false) as? PortTableRowView else { continue }
+            configureExpansion(view, row: index, animated: animated)
+            let cell = tableView.view(atColumn: 0, row: index, makeIfNecessary: false)
+            if let icon = cell?.subviews.first as? NSImageView {
+                let open = index == expandedRow
+                icon.image = MacAssistantUI.symbol(open ? "chevron.down" : "chevron.right", pointSize: 12)
+                if animated { MacMotion.rotate(icon, by: open ? .pi / 2 : -.pi / 2) }
+            }
+        }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = animated ? MacMotion.transition : 0
+            context.timingFunction = MacMotion.ease
+            context.allowsImplicitAnimation = animated
+            tableView.noteHeightOfRows(withIndexesChanged: changed)
+        }
+        tableView.scrollRowToVisible(row)
+    }
+
+    func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
+        expandedRow == row ? 114 : 54
+    }
+
+    @objc private func detailsPressed(_ sender: MacTextButton) {
+        showRow(tableView.row(for: sender))
+    }
+
+    private func showRow(_ row: Int) {
+        guard filteredUsages.indices.contains(row) else { return }
+        tableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
         showDetails(for: filteredUsages[row])
     }
 
+    private func portMenu(row: Int) -> NSMenu? {
+        guard filteredUsages.indices.contains(row) else { return nil }
+        let usage = filteredUsages[row]
+        let menu = NSMenu()
+        menu.addAction(expandedRow == row ? "收起资源摘要" : "展开资源摘要") { [weak self] in
+            guard let self, let current = self.filteredUsages.firstIndex(of: usage) else { return }
+            self.toggleExpansion(at: current)
+        }
+        menu.addAction("查看进程详情") { [weak self] in self?.showDetails(for: usage) }
+        menu.addAction(favoritePorts.contains(usage.port) ? "取消常用端口" : "标记为常用端口") { [weak self] in
+            self?.toggleFavoritePort(usage.port)
+        }
+        menu.addItem(.separator())
+        func copy(_ title: String, _ text: String) {
+            menu.addAction(title) {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(text, forType: .string)
+            }
+        }
+        copy("复制端口号 \(usage.port)", String(usage.port))
+        copy("复制监听地址", usage.endpoint)
+        copy("复制 PID \(usage.pid)", String(usage.pid))
+        if !usage.executablePath.isEmpty { copy("复制可执行文件路径", usage.executablePath) }
+        if let url = manager.locationURL(for: usage) {
+            menu.addAction("在 Finder 中显示") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+        }
+        return menu
+    }
+
     private func showDetails(for usage: PortUsage) {
+        guard let window, window.attachedSheet == nil else { return }
         let controller = PortDetailWindowController(usage: usage, manager: manager)
-        if case .stop(let method) = controller.runModal(parentWindow: window) {
-            stop(usage, method: method)
+        controller.present(on: window) { [weak self] response in
+            if case .stop(let method) = response { self?.stop(usage, method: method) }
         }
     }
 
@@ -778,26 +885,159 @@ final class PortManagementView: NSView, NSTableViewDataSource, NSTableViewDelega
     }
 }
 
+private final class PortInlineSummary: NSView {
+    private let usage: PortUsage
+    private let actions: () -> NSMenu?
+    private let stats = MacAssistantUI.title("正在读取进程…", size: 14, weight: .medium)
+    private let trend = PortTrend()
+    private var timer: Timer?
+    private var baseline: (time: TimeInterval, cpu: UInt64)?
+
+    init(usage: PortUsage, actions: @escaping () -> NSMenu?) {
+        self.usage = usage
+        self.actions = actions
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        let copy = MacTextButton(title: "复制地址", symbolName: "doc.on.doc", role: .plain)
+        copy.target = self
+        copy.action = #selector(copyAddress(_:))
+        let more = MacIconButton(symbolName: "ellipsis")
+        more.target = self
+        more.style = .subtle
+        more.action = #selector(showActions(_:))
+        trend.translatesAutoresizingMaskIntoConstraints = false
+        [trend, stats, copy, more].forEach {
+            addSubview($0)
+            $0.centerYAnchor.constraint(equalTo: centerYAnchor).isActive = true
+        }
+        NSLayoutConstraint.activate([
+            trend.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 20),
+            trend.widthAnchor.constraint(equalTo: widthAnchor, multiplier: 0.22),
+            trend.heightAnchor.constraint(equalToConstant: 26),
+            stats.leadingAnchor.constraint(equalTo: trend.trailingAnchor, constant: 30),
+            copy.leadingAnchor.constraint(greaterThanOrEqualTo: stats.trailingAnchor, constant: 12),
+            copy.trailingAnchor.constraint(equalTo: more.leadingAnchor, constant: -15),
+            more.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8)
+        ])
+    }
+    required init?(coder: NSCoder) { nil }
+    deinit { timer?.invalidate() }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        NotificationCenter.default.removeObserver(self)
+        if let window {
+            NotificationCenter.default.addObserver(self, selector: #selector(updateVisibility),
+                name: NSWindow.didChangeOcclusionStateNotification, object: window)
+        }
+        updateVisibility()
+    }
+
+    override func viewDidHide() { super.viewDidHide(); updateVisibility() }
+    override func viewDidUnhide() { super.viewDidUnhide(); updateVisibility() }
+
+    @objc private func updateVisibility() {
+        timer?.invalidate()
+        timer = nil
+        baseline = nil
+        guard window?.occlusionState.contains(.visible) == true, !isHiddenOrHasHiddenAncestor else { return }
+        let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in self?.sample() }
+        timer.tolerance = 0.3
+        self.timer = timer
+        RunLoop.main.add(timer, forMode: .common)
+        sample()
+    }
+
+    @objc private func showActions(_ sender: MacIconButton) {
+        actions()?.popUp(positioning: nil, at: .zero, in: sender)
+    }
+
+    @objc private func copyAddress(_ sender: MacTextButton) {
+        NSPasteboard.general.clearContents()
+        if NSPasteboard.general.setString(usage.endpoint, forType: .string) { sender.confirmCopy() }
+    }
+
+    private func sample() {
+        guard !visibleRect.isEmpty, !isHiddenOrHasHiddenAncestor else { baseline = nil; return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard let task = PortManager.taskInfo(pid: usage.pid),
+              usage.processIdentity == nil || DarwinPortProcessInspector().identity(pid: usage.pid) == usage.processIdentity else {
+            stats.stringValue = "进程已退出或无法读取，请刷新"
+            timer?.invalidate()
+            return
+        }
+        var cpu = "—"
+        if let baseline, now > baseline.time, task.cpuNanos >= baseline.cpu {
+            let percent = Double(task.cpuNanos - baseline.cpu) / (now - baseline.time) / 1e7
+            cpu = String(format: "%.1f%%", percent)
+            trend.append(percent)
+        }
+        baseline = (now, task.cpuNanos)
+        let memory = ByteCountFormatter.string(fromByteCount: Int64(clamping: task.residentMemoryBytes), countStyle: .memory)
+        stats.stringValue = "CPU   \(cpu)         内存   \(memory)"
+    }
+}
+
+private final class PortTrend: NSView {
+    private var values: [Double] = []
+    func append(_ percent: Double) {
+        values.append(percent)
+        if values.count > 30 { values.removeFirst() }
+        needsDisplay = true
+    }
+    override func draw(_ dirtyRect: NSRect) {
+        let peak = max(1, values.max() ?? 0)
+        let path = NSBezierPath()
+        for (index, value) in values.enumerated() {
+            let p = NSPoint(x: bounds.width * CGFloat(index) / CGFloat(max(1, values.count - 1)),
+                            y: 1 + (bounds.height - 2) * value / peak)
+            if index == 0 { path.move(to: p) }
+            path.line(to: p)
+        }
+        MacAssistantUI.Color.accent.setStroke()
+        path.lineWidth = 2
+        path.stroke()
+    }
+}
+
 private final class PortTableRowView: NSTableRowView {
+    weak var detail: PortInlineSummary?
+
+    // AppKit stretches each column cell to the full expanded row height.
+    // Route clicks in the lower strip to its controls before those cells.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        if let detail,
+           let hit = detail.hitTest(convert(point, from: superview)) { return hit }
+        return super.hitTest(point)
+    }
+
+    private var hovered = false { didSet { needsDisplay = true } }
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach { removeTrackingArea($0) }
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.activeInKeyWindow, .inVisibleRect, .mouseEnteredAndExited], owner: self))
+    }
+    override func mouseEntered(with event: NSEvent) { hovered = true }
+    override func mouseExited(with event: NSEvent) { hovered = false }
+
     override func drawBackground(in dirtyRect: NSRect) {
-        let rect = bounds.insetBy(dx: 4, dy: 3)
+        let rect = NSRect(x: 4, y: 3, width: max(0, bounds.width - 8), height: 48)
         let path = NSBezierPath(roundedRect: rect, xRadius: 8, yRadius: 8)
-        (isSelected ? MacAssistantUI.Color.blue.withAlphaComponent(0.10) : MacAssistantUI.Color.field.withAlphaComponent(0.58)).setFill()
+        (bounds.height > 80 || isSelected ? MacAssistantUI.Color.sidebarSelected : hovered ? MacAssistantUI.Color.hairline : .clear).setFill()
         path.fill()
 
         if !isSelected {
-            MacAssistantUI.Color.hairline.setStroke()
-            path.lineWidth = 1
-            path.stroke()
+            MacAssistantUI.Color.separator.setFill()
+            NSRect(x: 10, y: 0, width: max(0, bounds.width - 20), height: 1).fill(using: .sourceOver)
         }
     }
 
     override func drawSelection(in dirtyRect: NSRect) {
-        let rect = bounds.insetBy(dx: 4, dy: 3)
+        let rect = NSRect(x: 4, y: 3, width: max(0, bounds.width - 8), height: 48)
         let path = NSBezierPath(roundedRect: rect, xRadius: 8, yRadius: 8)
-        MacAssistantUI.Color.blue.withAlphaComponent(0.12).setFill()
+        MacAssistantUI.Color.accent.withAlphaComponent(0.12).setFill()
         path.fill()
-        MacAssistantUI.Color.blue.withAlphaComponent(0.35).setStroke()
+        MacAssistantUI.Color.accent.withAlphaComponent(0.35).setStroke()
         path.lineWidth = 1
         path.stroke()
     }
@@ -823,12 +1063,6 @@ private final class PortTableHeaderView: NSView {
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
-        wantsLayer = true
-        layer?.backgroundColor = NSColor.systemGray.withAlphaComponent(0.08).cgColor
-        layer?.cornerRadius = 8
-        layer?.cornerCurve = .continuous
-        layer?.borderColor = MacAssistantUI.Color.hairline.cgColor
-        layer?.borderWidth = 1
     }
 
     required init?(coder: NSCoder) {
@@ -853,11 +1087,11 @@ private final class PortTableHeaderView: NSView {
         super.draw(dirtyRect)
         var x: CGFloat = -horizontalOffset
         let attributes: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 12, weight: .bold),
+            .font: NSFont.systemFont(ofSize: 14, weight: .medium),
             .foregroundColor: NSColor.secondaryLabelColor
         ]
 
-        for (index, column) in columns.enumerated() {
+        for column in columns {
             let rect = NSRect(x: x, y: 0, width: column.width, height: bounds.height)
             guard rect.maxX >= 0, rect.minX <= bounds.width else {
                 x += column.width
@@ -871,110 +1105,7 @@ private final class PortTableHeaderView: NSView {
             )
 
             x += column.width
-            if index < columns.count - 1 {
-                MacAssistantUI.Color.hairline.setStroke()
-                let separator = NSBezierPath()
-                separator.move(to: NSPoint(x: x, y: 8))
-                separator.line(to: NSPoint(x: x, y: bounds.height - 8))
-                separator.lineWidth = 1
-                separator.stroke()
-            }
         }
-    }
-}
-
-private final class PortBadgeView: NSView {
-    private let title: String
-    private let tint: NSColor
-
-    init(title: String, tint: NSColor) {
-        self.title = title
-        self.tint = tint
-        super.init(frame: .zero)
-        translatesAutoresizingMaskIntoConstraints = false
-        widthAnchor.constraint(equalToConstant: 48).isActive = true
-        heightAnchor.constraint(equalToConstant: 24).isActive = true
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("未实现 init(coder:)")
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        super.draw(dirtyRect)
-        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 6, yRadius: 6)
-        tint.withAlphaComponent(0.12).setFill()
-        path.fill()
-        tint.withAlphaComponent(0.26).setStroke()
-        path.lineWidth = 1
-        path.stroke()
-
-        let attributes: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 11, weight: .bold),
-            .foregroundColor: tint
-        ]
-        let size = (title as NSString).size(withAttributes: attributes)
-        title.draw(
-            in: NSRect(x: (bounds.width - size.width) / 2, y: (bounds.height - size.height) / 2 - 0.5, width: size.width, height: size.height),
-            withAttributes: attributes
-        )
-    }
-}
-
-private final class PortFavoriteButton: NSControl {
-    let port: Int
-    private var isFavorite: Bool
-    private var isPressed = false {
-        didSet { needsDisplay = true }
-    }
-
-    init(port: Int, isFavorite: Bool) {
-        self.port = port
-        self.isFavorite = isFavorite
-        super.init(frame: .zero)
-        translatesAutoresizingMaskIntoConstraints = false
-        widthAnchor.constraint(equalToConstant: 28).isActive = true
-        heightAnchor.constraint(equalToConstant: 28).isActive = true
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("未实现 init(coder:)")
-    }
-
-    override func mouseDown(with event: NSEvent) {
-        guard isEnabled else { return }
-        isPressed = true
-    }
-
-    override func mouseDragged(with event: NSEvent) {
-        guard isEnabled else { return }
-        isPressed = bounds.contains(convert(event.locationInWindow, from: nil))
-    }
-
-    override func mouseUp(with event: NSEvent) {
-        guard isEnabled else { return }
-        let shouldSendAction = isPressed && bounds.contains(convert(event.locationInWindow, from: nil))
-        isPressed = false
-        if shouldSendAction {
-            sendAction(action, to: target)
-        }
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        super.draw(dirtyRect)
-        let tint = isFavorite ? NSColor.systemYellow : NSColor.secondaryLabelColor
-        if isPressed || isFavorite {
-            let chrome = NSBezierPath(roundedRect: bounds.insetBy(dx: 2, dy: 2), xRadius: 7, yRadius: 7)
-            tint.withAlphaComponent(isPressed ? 0.18 : 0.10).setFill()
-            chrome.fill()
-        }
-
-        let symbol = isFavorite ? "star.fill" : "star"
-        guard let icon = MacAssistantUI.symbol(symbol, pointSize: 15, weight: .semibold) else { return }
-        let rect = NSRect(x: (bounds.width - 16) / 2, y: (bounds.height - 16) / 2, width: 16, height: 16)
-        icon.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1)
-        tint.setFill()
-        rect.fill(using: .sourceAtop)
     }
 }
 
@@ -989,6 +1120,7 @@ final class PortDetailWindowController: NSWindowController, NSWindowDelegate {
     private let resourceQueue = DispatchQueue(label: "com.fusheng.mac-tool.port-detail-resource", qos: .utility)
     private var response: PortDetailResponse = .close
     private var refreshTimer: Timer?
+    private var baseline: PortManager.ResourceBaseline?
     private var resourceLabels: [ResourceField: NSTextField] = [:]
     private var stopButton: MacTextButton?
     private var stopMethodPopup: MacSelectControl?
@@ -1015,23 +1147,23 @@ final class PortDetailWindowController: NSWindowController, NSWindowDelegate {
         fatalError("未实现 init(coder:)")
     }
 
-    func runModal(parentWindow: NSWindow?) -> PortDetailResponse {
-        guard let window else { return .close }
-        if let parentWindow {
-            let parentFrame = parentWindow.frame
-            let windowFrame = window.frame
-            window.setFrameOrigin(NSPoint(
-                x: parentFrame.midX - windowFrame.width / 2,
-                y: parentFrame.midY - windowFrame.height / 2
-            ))
-        } else {
-            window.center()
+    func present(on parent: NSWindow, completion: @escaping (PortDetailResponse) -> Void) {
+        guard let window else { return }
+        parent.beginSheet(window) { [self] _ in
+            refreshTimer?.invalidate()
+            completion(response)
         }
-        window.makeKeyAndOrderFront(nil)
-        updateResourceSnapshot()
         startRefreshing()
-        NSApp.runModal(for: window)
-        return response
+    }
+
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        if window?.occlusionState.contains(.visible) == true {
+            startRefreshing()
+        } else {
+            refreshTimer?.invalidate()
+            refreshTimer = nil
+            baseline = nil
+        }
     }
 
     deinit {
@@ -1066,7 +1198,7 @@ final class PortDetailWindowController: NSWindowController, NSWindowDelegate {
     private func headerView() -> NSView {
         let title = MacAssistantUI.title("\(usage.displayName) 正在监听 \(usage.port)", size: 17, weight: .bold)
         title.maximumNumberOfLines = 2
-        let subtitle = MacAssistantUI.caption("双击列表只查看详情；需要释放端口时，请先选择停止方式。", size: 12)
+        let subtitle = MacAssistantUI.caption("停止进程会影响它占用的所有端口，请先确认进程和路径。", size: 12)
         subtitle.maximumNumberOfLines = 2
 
         let stack = NSStackView(views: [title, subtitle])
@@ -1079,12 +1211,7 @@ final class PortDetailWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func detailCard() -> NSView {
-        let card = LayerBackedView(
-            backgroundColor: MacAssistantUI.Color.card,
-            cornerRadius: 14,
-            borderColor: MacAssistantUI.Color.hairline,
-            borderWidth: 1
-        )
+        let card = LayerBackedView()
         card.widthAnchor.constraint(equalToConstant: 512).isActive = true
 
         let stack = NSStackView()
@@ -1108,7 +1235,7 @@ final class PortDetailWindowController: NSWindowController, NSWindowDelegate {
         stack.addArrangedSubview(resourceRow(title: "内存", field: .memory))
         stack.addArrangedSubview(resourceRow(title: "虚拟内存", field: .virtualMemory))
         stack.addArrangedSubview(resourceRow(title: "线程数", field: .threads))
-        stack.addArrangedSubview(resourceRow(title: "打开文件", field: .openFiles))
+        stack.addArrangedSubview(resourceRow(title: "文件描述符", field: .openFiles))
         stack.addArrangedSubview(resourceRow(title: "父进程", field: .parentPID))
         stack.addArrangedSubview(resourceRow(title: "状态", field: .state))
         stack.addArrangedSubview(resourceRow(title: "运行时长", field: .elapsed))
@@ -1270,10 +1397,13 @@ final class PortDetailWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func startRefreshing() {
-        refreshTimer?.invalidate()
-        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+        guard refreshTimer == nil, window?.sheetParent != nil, isProcessAlive,
+              window?.occlusionState.contains(.visible) == true else { return }
+        updateResourceSnapshot()
+        let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
             self?.updateResourceSnapshot()
         }
+        timer.tolerance = 0.3
         refreshTimer = timer
         RunLoop.main.add(timer, forMode: .common)
     }
@@ -1283,20 +1413,22 @@ final class PortDetailWindowController: NSWindowController, NSWindowDelegate {
             return
         }
         isResourceSnapshotLoading = true
-        let pid = usage.pid
-        resourceQueue.async { [weak self] in
-            let result = Result { try self?.manager.resourceSnapshot(pid: pid) }
+        resourceQueue.async { [weak self, usage, manager, baseline] in
+            let result = Result { try manager.resourceSnapshot(for: usage, previous: baseline) }
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.isResourceSnapshotLoading = false
                 guard self.window?.isVisible == true else { return }
                 switch result {
-                case .success(let snapshot?):
+                case .success(let (snapshot, baseline)):
+                    self.baseline = baseline
                     self.isProcessAlive = true
                     self.stopButton?.isEnabled = self.usage.pid != getpid()
                     self.stopMethodPopup?.isEnabled = self.usage.pid != getpid()
                     self.apply(snapshot: snapshot)
-                case .success(nil), .failure:
+                case .failure:
+                    self.refreshTimer?.invalidate()
+                    self.refreshTimer = nil
                     self.isProcessAlive = false
                     self.stopButton?.isEnabled = false
                     self.stopMethodPopup?.isEnabled = false
@@ -1332,7 +1464,7 @@ final class PortDetailWindowController: NSWindowController, NSWindowDelegate {
 
     @objc private func closePressed() {
         response = .close
-        closeModal()
+        closeSheet()
     }
 
     @objc private func stopPressed() {
@@ -1340,14 +1472,13 @@ final class PortDetailWindowController: NSWindowController, NSWindowDelegate {
         let index = stopMethodPopup?.selectedIndex ?? PortStopMethod.allCases.firstIndex(of: .terminate) ?? 1
         let method = PortStopMethod.allCases.indices.contains(index) ? PortStopMethod.allCases[index] : .terminate
         response = .stop(method)
-        closeModal()
+        closeSheet()
     }
 
     func windowWillClose(_ notification: Notification) {
         refreshTimer?.invalidate()
         refreshTimer = nil
         isResourceSnapshotLoading = false
-        NSApp.stopModal()
     }
 
     @objc private func copyKillCommand() {
@@ -1383,11 +1514,10 @@ final class PortDetailWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
-    private func closeModal() {
+    private func closeSheet() {
         refreshTimer?.invalidate()
         refreshTimer = nil
-        window?.close()
-        NSApp.stopModal()
+        if let window { window.sheetParent?.endSheet(window) }
     }
 }
 

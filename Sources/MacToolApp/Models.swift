@@ -448,20 +448,20 @@ enum ClipboardShortcut: String, CaseIterable, Codable, Hashable {
         case .quickLook: return "快速预览"
         case .selectPreviousItem: return "选择上一条"
         case .selectNextItem: return "选择下一条"
-        case .selectPreviousApplication: return "切到左侧应用"
-        case .selectNextApplication: return "切到右侧应用"
-        case .pasteVisibleItem: return "快速粘贴可见项"
+        case .selectPreviousApplication: return "上一筛选项"
+        case .selectNextApplication: return "下一筛选项"
+        case .pasteVisibleItem: return "快速粘贴编号项"
         }
     }
 
     var detail: String {
         switch self {
         case .pasteVisibleItem:
-            return "录制任意数字键 1-9，用同一组修饰键快速粘贴当前可见记录。"
+            return "录制任意数字键 1-9，从当前首条可见记录起，按顺序快速粘贴前 9 条。"
         case .showActionsMenu:
             return "等同于对当前选中记录点鼠标右键。"
         case .selectPreviousApplication, .selectNextApplication:
-            return "在剪贴板顶部应用筛选条中切换。"
+            return "在剪贴板顶部筛选条中切换。"
         default:
             return "剪贴板历史面板打开时生效。"
         }

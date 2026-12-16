@@ -70,7 +70,7 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
     private final class ArchiveToolbarButton: NSControl {
         private let iconView = NSImageView()
         private let titleLabel = NSTextField(labelWithString: "")
-        private var tintColor: NSColor = .controlAccentColor
+        private var tintColor: NSColor = MacAssistantUI.Color.accent
         private var isPressed = false
 
         override var isEnabled: Bool {
@@ -123,6 +123,7 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
         override func mouseDown(with event: NSEvent) {
             guard isEnabled else { return }
             setPressed(true)
+            MacMotion.pulse(self, scale: 0.96)
 
             var shouldSendAction = true
             while let nextEvent = window?.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) {
@@ -217,7 +218,8 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
     private var isLoadingEntries = false
     private var isArchiveOperationRunning = false
 
-    private let outlineView = NSOutlineView()
+    private let outlineView = MacActionOutlineView()
+    private let openButton = MacTextButton(title: "打开", role: .link)
     private let sidebarOutlineView = NSOutlineView()
     private let statusLabel = NSTextField(labelWithString: "")
     private let addButton = ArchiveToolbarButton()
@@ -373,7 +375,7 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
         let expandItem = makeToolbarAction(
             title: "全部展开",
             symbol: "chevron.right",
-            tint: .systemBlue,
+            tint: MacAssistantUI.Color.accent,
             button: expandButton,
             label: expandLabel,
             action: #selector(toggleExpandAll)
@@ -562,6 +564,10 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
     private func makeInspectorView() -> NSView {
         let container = panelView()
         let titleLabel = panelTitle("预览与信息")
+        openButton.target = self
+        openButton.action = #selector(openSelected)
+        openButton.isEnabled = false
+        container.addSubview(openButton)
 
         let previewWell = LayerBackedView(
             backgroundColor: MacAssistantUI.Color.cardHover,
@@ -570,7 +576,7 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
             borderWidth: 1
         )
         previewImageView.imageScaling = .scaleProportionallyDown
-        previewImageView.contentTintColor = MacAssistantUI.Color.blue
+        previewImageView.contentTintColor = MacAssistantUI.Color.accent
         previewImageView.translatesAutoresizingMaskIntoConstraints = false
         previewWell.addSubview(previewImageView)
 
@@ -622,7 +628,9 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
             preferredHeight,
             detailsStack.bottomAnchor.constraint(lessThanOrEqualTo: container.bottomAnchor, constant: -12),
             titleLabel.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 16),
-            titleLabel.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -16),
+            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: openButton.leadingAnchor, constant: -6),
+            openButton.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -10),
+            openButton.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor),
             titleLabel.topAnchor.constraint(equalTo: container.topAnchor, constant: 13),
 
             previewWell.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 18),
@@ -737,6 +745,18 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
         outlineView.setDraggingSourceOperationMask(.copy, forLocal: false)
         outlineView.target = self
         outlineView.doubleAction = #selector(openSelected)
+        outlineView.openSelection = { [weak self] in self?.openSelected() }
+        outlineView.selectionMenu = { [weak self] in
+            guard let self else { return nil }
+            let menu = NSMenu()
+            if self.selectedNodes().count == 1 {
+                menu.addAction(self.openButton.title) { [weak self] in self?.openSelected() }
+            }
+            if self.extractButton.isEnabled {
+                menu.addAction("提取所选项目…") { [weak self] in self?.extractSelected() }
+            }
+            return menu
+        }
 
         let nameColumn = NSTableColumn(identifier: Column.name)
         nameColumn.title = "名称"
@@ -843,6 +863,7 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
             rootNodes = loaded.rootNodes
             refreshSidebar()
             applyFilter()
+            MacMotion.appear(outlineView.enclosingScrollView ?? outlineView, y: 6)
             if let successMessage {
                 statusLabel.stringValue = successMessage
             } else {
@@ -1127,6 +1148,7 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
             guard let node = sidebarOutlineView.item(atRow: sidebarOutlineView.selectedRow) as? Node else { return }
             selectedDirectoryPath = node.path.isEmpty ? nil : node.path
             applyFilter()
+            MacMotion.appear(outlineView.enclosingScrollView ?? outlineView, x: 7, duration: 0.16)
             return
         }
         updateSelectionState()
@@ -1139,7 +1161,7 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
             pointSize: 14,
             weight: .semibold
         ))
-        imageView.contentTintColor = node.path.isEmpty ? MacAssistantUI.Color.blue : MacAssistantUI.Color.amber
+        imageView.contentTintColor = node.path.isEmpty ? MacAssistantUI.Color.accent : MacAssistantUI.Color.amber
         imageView.translatesAutoresizingMaskIntoConstraints = false
 
         let label = NSTextField(labelWithString: node.name)
@@ -1165,6 +1187,11 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
 
     private func updateInspector() {
         let nodes = selectedNodes()
+        MacMotion.replaceContent(previewTitleLabel)
+        openButton.isEnabled = nodes.count == 1
+        if let node = nodes.first, node.isDirectory {
+            openButton.title = outlineView.isItemExpanded(node) ? "折叠" : "展开"
+        } else { openButton.title = "打开" }
         if nodes.isEmpty {
             updatePreviewPlaceholder()
             return
@@ -1177,8 +1204,8 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
     }
 
     private func updatePreviewPlaceholder() {
-        showPreviewImage(configuredSymbol(named: "archivebox.fill", pointSize: 64, weight: .regular), tint: MacAssistantUI.Color.blue)
-        previewImageView.contentTintColor = MacAssistantUI.Color.blue
+        showPreviewImage(configuredSymbol(named: "archivebox.fill", pointSize: 64, weight: .regular), tint: MacAssistantUI.Color.accent)
+        previewImageView.contentTintColor = MacAssistantUI.Color.accent
         previewTitleLabel.stringValue = "选择文件查看详情"
         previewSubtitleLabel.stringValue = "左侧选择目录，中央选择文件后，这里会显示缩略图和属性。"
         previewSizeValue.stringValue = "--"
@@ -1205,8 +1232,8 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
         let totalSize = containedFiles.compactMap(\.size).reduce(Int64(0), +)
         previewTitleLabel.stringValue = node.name
         previewSubtitleLabel.stringValue = node.isDirectory
-            ? "文件夹包含 \(containedFiles.count) 个文件，双击可展开或折叠。"
-            : "双击可临时解压并打开，也可以直接拖拽到 Finder。"
+            ? "文件夹包含 \(containedFiles.count) 个文件，点击右上角按钮展开或折叠。"
+            : "按回车键临时解压并打开，也可以拖到 Finder。"
         previewSizeValue.stringValue = node.isDirectory
             ? (containedFiles.isEmpty ? "--" : ByteCountFormatter.string(fromByteCount: totalSize, countStyle: .file))
             : text(for: node, column: Column.size)
@@ -1220,13 +1247,13 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
         }
 
         guard let entry = node.entry else {
-            previewSubtitleLabel.stringValue = "可双击临时解压并使用系统默认应用打开。"
+            previewSubtitleLabel.stringValue = "点击「打开」临时解压并使用默认应用打开。"
             showPreviewImage(icon(for: node), tint: nil)
             return
         }
 
         guard isImageEntry(entry) || isTextEntry(entry) else {
-            previewSubtitleLabel.stringValue = "可双击临时解压并使用系统默认应用打开。"
+            previewSubtitleLabel.stringValue = "点击「打开」临时解压并使用默认应用打开。"
             showPreviewImage(icon(for: node), tint: nil)
             return
         }
@@ -1265,14 +1292,14 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
         switch result {
         case .image(let image):
             showPreviewImage(image, tint: nil)
-            previewSubtitleLabel.stringValue = "已显示图片预览，双击可临时解压并打开完整文件。"
+            previewSubtitleLabel.stringValue = "已显示图片预览，点击「打开」查看完整文件。"
         case .text(let preview):
             showPreviewText(preview)
             previewSubtitleLabel.stringValue = preview.isEmpty
-                ? "文本文件为空，双击可用默认应用打开。"
-                : "已显示文本预览，双击可临时解压并打开完整文件。"
+                ? "文本文件为空，按回车键用默认应用打开。"
+                : "已显示文本预览，点击「打开」查看完整文件。"
         case .fallback:
-            previewSubtitleLabel.stringValue = "可双击临时解压并使用系统默认应用打开。"
+            previewSubtitleLabel.stringValue = "点击「打开」临时解压并使用默认应用打开。"
         case .passwordRequired:
             previewSubtitleLabel.stringValue = "该文件需要密码，执行打开或解压时会提示输入。"
         case .failure(let message):
@@ -1284,6 +1311,7 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
         previewTextScrollView.isHidden = true
         previewImageView.isHidden = false
         previewImageView.image = image
+        MacMotion.appear(previewImageView, y: 4, duration: 0.15)
         previewImageView.contentTintColor = tint
         previewTextView.string = ""
     }
@@ -1292,6 +1320,7 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
         previewImageView.isHidden = true
         previewTextScrollView.isHidden = false
         previewTextView.string = text
+        MacMotion.appear(previewTextScrollView, y: 4, duration: 0.15)
     }
 
     private func fileEntries(containedIn node: Node) -> [ArchiveBrowserEntry] {
@@ -1404,6 +1433,7 @@ final class ArchiveBrowserWindowController: NSWindowController, NSOutlineViewDat
             } else {
                 outlineView.expandItem(node)
             }
+            updateInspector()
             return
         }
         guard let entry = node.entry, !entry.isDirectory else { return }

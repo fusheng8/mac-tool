@@ -131,9 +131,11 @@ final class ClipboardHistoryController {
 
     private func scheduleClipboardTimer() {
         timer?.invalidate()
+        timer = nil
+        guard !store.clipboard.recordingPaused else { return }
         let interval = TimeInterval(ClipboardConfig.normalizedPollIntervalMilliseconds(store.clipboard.pollIntervalMilliseconds)) / 1000
         timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
-            guard let self else { return }
+            guard let self, self.pasteboard.changeCount != self.changeTracker.lastChangeCount else { return }
             self.pollPasteboard(sourceApp: self.trackedSourceApplication())
         }
         RunLoop.main.add(timer!, forMode: .common)
@@ -209,8 +211,9 @@ final class ClipboardHistoryController {
         }
     }
 
-    func copyBackToPasteboard(_ item: ClipboardHistoryItem, mode: ClipboardPasteMode) {
-        _ = writeToPasteboard(item, mode: mode)
+    @discardableResult
+    func copyBackToPasteboard(_ item: ClipboardHistoryItem, mode: ClipboardPasteMode) -> Bool {
+        writeToPasteboard(item, mode: mode)
     }
 
     private func writeToPasteboard(_ item: ClipboardHistoryItem, mode: ClipboardPasteMode) -> Bool {
@@ -502,7 +505,7 @@ final class ClipboardHistoryController {
         )
     }
 
-    private func contentKind(for item: ClipboardHistoryItem) -> ClipboardContentKind {
+    func contentKind(for item: ClipboardHistoryItem) -> ClipboardContentKind {
         switch item.metadata.contentType {
         case "图片":
             return .image

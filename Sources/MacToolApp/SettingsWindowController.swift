@@ -8,7 +8,7 @@ import UniformTypeIdentifiers
 
 final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTextFieldDelegate {
     private enum Layout {
-        static let sidebarWidth: CGFloat = 206
+        static let sidebarWidth: CGFloat = 410
         static let sidebarHorizontalInset: CGFloat = 14
     }
 
@@ -108,10 +108,17 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
     private let contentStack = NSStackView()
     private let pageTitleLabel = NSTextField(labelWithString: "")
     private let sidebarSearchField = MacSearchField()
-    private let sidebarToggle = MacIconButton(symbolName: "sidebar.left")
+    private let searchDismiss = MacClickableSurface()
+    private let pageMark = NSImageView()
+    private let pageSummary = NSStackView()
     private weak var sidebarSurface: NSView?
-    private var sidebarLeading: NSLayoutConstraint?
-    private var toggleLeading: NSLayoutConstraint?
+    private let overview = MacOverviewView()
+    private let navigation = MacPillSelector(["概览", "端口", "工具", "活动"])
+    private weak var pageArea: NSView?
+    private let provider = SystemInfoProvider()
+    private let processes = ActiveProcessSampler()
+    private var latestSnapshot: SystemInfoSnapshot?
+    private var sampleGeneration = 0
     private let sidebarNoResultsLabel = MacAssistantUI.caption("未找到相关功能", size: 12)
     private let refreshDisplaysButton = MacIconButton(symbolName: "arrow.clockwise")
     private let sidebarItems = ControlCenterRoute.allCases.map { route in
@@ -144,8 +151,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
     private let displayExternalOnlySwitch = MacSwitchControl()
     private var archiveFormatSwitches: [ArchiveFormat: MacSwitchControl] = [:]
     private let maxHistoryCountControl = MacNumberControl()
-    private let portManagementView = PortManagementView()
-    private let applicationUninstallerView = ApplicationUninstallerView()
+    private lazy var portManagementView = PortManagementView()
+    private lazy var applicationUninstallerView = ApplicationUninstallerView()
     private let resolutionPopup = MacSelectControl()
     private var displayModeOptions: [DisplayModeOption] = []
     private weak var resolutionStatusLabel: NSTextField?
@@ -161,6 +168,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
     private var pendingDisplayStateRefreshWorkItem: DispatchWorkItem?
     private weak var ddcStatusLabel: NSTextField?
     private var systemOverviewTimer: Timer?
+    private var screensAsleep = false
     private let systemOverviewQueue = DispatchQueue(label: "com.fusheng.mac-tool.system-overview", qos: .utility)
     private var isSystemOverviewSampling = false
     private var previousSystemProcessorTicks: SystemProcessorTicks?
@@ -201,7 +209,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         self.profiles = store.profiles
 
         let window = ControlCenterWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1080, height: 724),
+            contentRect: NSRect(x: 0, y: 0, width: 1120, height: 720),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -215,6 +223,10 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         window.delegate = self
         window.onToggleSidebar = { [weak self] in self?.toggleSidebar() }
         window.onSearch = { [weak self] local in self?.focusSearch(local: local) }
+        for name in [NSWorkspace.screensDidSleepNotification, NSWorkspace.screensDidWakeNotification] {
+            NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(screenPowerChanged(_:)),
+                name: name, object: nil)
+        }
         NotificationCenter.default.addObserver(self, selector: #selector(historyDidChange),
             name: .clipboardHistoryDidChange, object: nil)
         NotificationCenter.default.addObserver(
@@ -237,7 +249,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         resolutionPopup.widthAnchor.constraint(equalToConstant: 268).isActive = true
         configureArchiveCompressionLevelControl()
         buildUI()
-        refreshDisplays()
+        reloadCurrentPage()
     }
 
     required init?(coder: NSCoder) {
@@ -248,6 +260,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         stopSystemOverviewTimer()
         pendingDisplayStateRefreshWorkItem?.cancel()
         NotificationCenter.default.removeObserver(self)
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
     }
 
     func selectPage(_ page: ControlCenterRoute) {
@@ -256,12 +269,16 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         let port = page == .ports ? ControlCenterRoute.portNumber(sidebarSearchField.text) : nil
         if !sidebarSearchField.text.isEmpty { sidebarSearchField.text = "" }
         window?.makeFirstResponder(nil)
+        if sidebarSurface?.isHidden == false { toggleSidebar() }
         if selectedSettingsPage != page {
+            let previous = navigation.selection
             selectedSettingsPage = page
             if page == .displays { refreshDisplays() } else { reloadCurrentPage() }
             window?.layoutIfNeeded()
             scrollView.contentView.scroll(to: .zero)
             scrollView.reflectScrolledClipView(scrollView.contentView)
+            let direction: CGFloat = previous == navigation.selection ? 0 : previous < navigation.selection ? 1 : -1
+            MacMotion.appear(page == .overview ? overview : scrollView, x: 12 * direction, y: direction == 0 ? 7 : 0)
         } else if page == .ports {
             portManagementView.refresh()
         }
@@ -293,7 +310,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
 
     func windowWillClose(_ notification: Notification) {
         stopSystemOverviewTimer()
-        isSystemOverviewSampling = false
         pendingDisplayStateRefreshWorkItem?.cancel()
         cancelPendingDDCWrites()
         if pendingDisplayModeConfirmation != nil {
@@ -399,23 +415,99 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         window?.backgroundColor = .clear
         window?.isOpaque = false
 
-        let sidebar = MacGlassSurface(buildSidebar(), placement: .sidebar)
+        let backdrop = NSVisualEffectView()
+        backdrop.material = .underWindowBackground
+        backdrop.blendingMode = .behindWindow
+        backdrop.state = .active
+        backdrop.translatesAutoresizingMaskIntoConstraints = false
+        let tint = LayerBackedView(backgroundColor: MacAssistantUI.Color.graphite.withAlphaComponent(0.81))
+        for view in [backdrop, tint] {
+            contentView.addSubview(view)
+            NSLayoutConstraint.activate([
+                view.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
+                view.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
+                view.topAnchor.constraint(equalTo: contentView.topAnchor),
+                view.bottomAnchor.constraint(equalTo: contentView.bottomAnchor)
+            ])
+        }
+        let header = buildNavigation()
+        let sidebar = MacGlassSurface(buildSidebar(), placement: .panel, radius: 20)
         sidebarSurface = sidebar
-        let leading = sidebar.leadingAnchor.constraint(equalTo: contentView.leadingAnchor)
-        sidebarLeading = leading
+        sidebar.isHidden = true
         let main = buildMainArea()
-        contentView.addSubview(sidebar)
-        contentView.addSubview(main)
+        pageArea = main
+        let leading = main.leadingAnchor.constraint(equalTo: contentView.leadingAnchor)
+        searchDismiss.translatesAutoresizingMaskIntoConstraints = false
+        searchDismiss.isHidden = true
+        searchDismiss.activate = { [weak self] in self?.toggleSidebar() }
+        searchDismiss.wantsLayer = true
+        searchDismiss.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.12).cgColor
+        overview.translatesAutoresizingMaskIntoConstraints = false
+        [overview, main, header, searchDismiss, sidebar].forEach { contentView.addSubview($0) }
         NSLayoutConstraint.activate([
+            header.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
+            header.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
+            header.topAnchor.constraint(equalTo: contentView.topAnchor),
+            header.heightAnchor.constraint(equalToConstant: 64),
+            overview.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
+            overview.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
+            overview.topAnchor.constraint(equalTo: header.bottomAnchor),
+            overview.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
+            searchDismiss.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
+            searchDismiss.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
+            searchDismiss.topAnchor.constraint(equalTo: contentView.topAnchor),
+            searchDismiss.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
+            sidebar.centerXAnchor.constraint(equalTo: contentView.centerXAnchor),
+            sidebar.topAnchor.constraint(equalTo: header.bottomAnchor),
+            sidebar.heightAnchor.constraint(equalToConstant: 504),
             leading,
-            sidebar.topAnchor.constraint(equalTo: contentView.topAnchor),
-            sidebar.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
-            main.leadingAnchor.constraint(equalTo: sidebar.trailingAnchor),
             main.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
-            main.topAnchor.constraint(equalTo: contentView.topAnchor),
+            main.topAnchor.constraint(equalTo: header.bottomAnchor),
             main.bottomAnchor.constraint(equalTo: contentView.bottomAnchor)
         ])
     }
+
+    private func buildNavigation() -> NSView {
+        let header = LayerBackedView()
+        let mark = NSImageView(image: MacAssistantUI.monogram(width: 36, template: true))
+        mark.contentTintColor = .labelColor
+        let brand = NSStackView(views: [mark, MacAssistantUI.title("Mac助手", size: 17)])
+        brand.spacing = 12
+        let tabs = MacGlassSurface(navigation, placement: .action, radius: 17)
+        navigation.onSelect = { [weak self] index in
+            let pages: [ControlCenterRoute] = [.overview, .ports, .tools, .activity]
+            self?.selectPage(pages[index])
+        }
+        let search = MacIconButton(symbolName: "magnifyingglass")
+        let settings = MacIconButton(symbolName: "gearshape")
+        search.toolTip = "搜索功能或端口号  ⌘K"
+        settings.toolTip = "偏好设置"
+        search.action = #selector(searchPages)
+        settings.action = #selector(openPreferences)
+        for button in [search, settings] {
+            button.style = .subtle
+            button.target = self
+            button.tintColor = .labelColor
+        }
+        let actions = NSStackView(views: [search, settings])
+        actions.spacing = 16
+        for view in [brand, tabs, actions] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            header.addSubview(view)
+            view.centerYAnchor.constraint(equalTo: header.centerYAnchor).isActive = true
+        }
+        NSLayoutConstraint.activate([
+            brand.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 110),
+            tabs.centerXAnchor.constraint(equalTo: header.centerXAnchor),
+            tabs.widthAnchor.constraint(equalToConstant: 348),
+            tabs.heightAnchor.constraint(equalToConstant: 34),
+            actions.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: -30)
+        ])
+        return header
+    }
+
+    @objc private func searchPages() { focusSearch(local: false) }
+    @objc private func openPreferences() { selectPage(.preferences) }
 
     @objc private func toggleSidebar() {
         guard let sidebar = sidebarSurface else { return }
@@ -427,10 +519,13 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
             sidebarSearchField.text = ""
         }
         sidebar.isHidden = hide
-        sidebarLeading?.constant = hide ? -Layout.sidebarWidth : 0
-        toggleLeading?.constant = hide ? 92 : 18
-        sidebarToggle.setAccessibilityLabel(hide ? "显示侧栏" : "隐藏侧栏")
+        searchDismiss.isHidden = hide
+        if !hide { sidebarSearchField.focusForEditing(selectAll: true) }
         window?.layoutIfNeeded()
+        if !hide {
+            MacMotion.appear(searchDismiss, duration: 0.15)
+            MacMotion.appear(sidebar, y: -9)
+        }
     }
 
     private func buildSidebar() -> NSView {
@@ -480,7 +575,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         NSLayoutConstraint.activate([
             stack.leadingAnchor.constraint(equalTo: sidebar.leadingAnchor, constant: Layout.sidebarHorizontalInset),
             stack.trailingAnchor.constraint(equalTo: sidebar.trailingAnchor, constant: -Layout.sidebarHorizontalInset),
-            stack.topAnchor.constraint(equalTo: sidebar.topAnchor, constant: 52),
+            stack.topAnchor.constraint(equalTo: sidebar.topAnchor, constant: 12),
             sidebarSearchField.widthAnchor.constraint(equalTo: stack.widthAnchor)
         ])
         updateSidebarSelection()
@@ -489,7 +584,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
     }
 
     private func buildMainArea() -> NSView {
-        let main = LayerBackedView(backgroundColor: MacAssistantUI.Color.window)
+        let main = LayerBackedView()
         main.translatesAutoresizingMaskIntoConstraints = false
 
         let header = buildHeader()
@@ -501,7 +596,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
             header.leadingAnchor.constraint(equalTo: main.leadingAnchor),
             header.trailingAnchor.constraint(equalTo: main.trailingAnchor),
             header.topAnchor.constraint(equalTo: main.topAnchor),
-            header.heightAnchor.constraint(equalToConstant: 64),
+            header.heightAnchor.constraint(equalToConstant: 78),
 
             scrollView.leadingAnchor.constraint(equalTo: main.leadingAnchor),
             scrollView.trailingAnchor.constraint(equalTo: main.trailingAnchor),
@@ -513,7 +608,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
     }
 
     private func buildHeader() -> NSView {
-        let header = LayerBackedView(backgroundColor: MacAssistantUI.Color.window)
+        let header = LayerBackedView()
 
         displayTabsStack.orientation = .horizontal
         displayTabsStack.alignment = .centerY
@@ -521,19 +616,14 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         displayTabsStack.spacing = 4
         displayTabsStack.translatesAutoresizingMaskIntoConstraints = false
 
-        sidebarToggle.style = .subtle
-        sidebarToggle.tintColor = .secondaryLabelColor
-        sidebarToggle.toolTip = "显示或隐藏侧栏  ⌥⌘S"
-        sidebarToggle.setAccessibilityLabel("隐藏侧栏")
-        sidebarToggle.target = self
-        sidebarToggle.action = #selector(toggleSidebar)
-        let toggle = MacGlassSurface(sidebarToggle, placement: .action, radius: 16, inset: 1)
-        header.addSubview(toggle)
-        let leading = toggle.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 18)
-        toggleLeading = leading
-        pageTitleLabel.font = .systemFont(ofSize: 20, weight: .bold)
+        pageMark.translatesAutoresizingMaskIntoConstraints = false
+        pageMark.contentTintColor = MacAssistantUI.Color.accent
+        header.addSubview(pageMark)
+        pageTitleLabel.font = .systemFont(ofSize: 28, weight: .bold)
         pageTitleLabel.translatesAutoresizingMaskIntoConstraints = false
         header.addSubview(pageTitleLabel)
+        pageSummary.translatesAutoresizingMaskIntoConstraints = false
+        header.addSubview(pageSummary)
 
         refreshDisplaysButton.style = .subtle
         refreshDisplaysButton.target = self
@@ -545,33 +635,25 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         header.addSubview(headerActions)
         let separator = MacAssistantUI.separator()
         header.addSubview(separator)
-        scrollView.contentView.postsBoundsChangedNotifications = true
-        NotificationCenter.default.addObserver(self, selector: #selector(updateHeaderEdge),
-            name: NSView.boundsDidChangeNotification, object: scrollView.contentView)
-        headerEdge = separator
-        updateHeaderEdge()
-
         NSLayoutConstraint.activate([
-            leading,
-            toggle.centerYAnchor.constraint(equalTo: header.centerYAnchor),
-            pageTitleLabel.leadingAnchor.constraint(equalTo: toggle.trailingAnchor, constant: 12),
+            pageMark.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 42),
+            pageMark.centerYAnchor.constraint(equalTo: header.centerYAnchor),
+            pageMark.widthAnchor.constraint(equalToConstant: 30),
+            pageMark.heightAnchor.constraint(equalToConstant: 30),
+            pageTitleLabel.leadingAnchor.constraint(equalTo: pageMark.trailingAnchor, constant: 14),
             pageTitleLabel.centerYAnchor.constraint(equalTo: header.centerYAnchor),
-            headerActions.leadingAnchor.constraint(greaterThanOrEqualTo: pageTitleLabel.trailingAnchor, constant: 16),
-            headerActions.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: -24),
+            pageSummary.leadingAnchor.constraint(equalTo: pageTitleLabel.trailingAnchor, constant: 14),
+            pageSummary.centerYAnchor.constraint(equalTo: pageTitleLabel.centerYAnchor),
+            headerActions.leadingAnchor.constraint(greaterThanOrEqualTo: pageSummary.trailingAnchor, constant: 16),
+            headerActions.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: -42),
             headerActions.centerYAnchor.constraint(equalTo: header.centerYAnchor),
-            separator.leadingAnchor.constraint(equalTo: header.leadingAnchor),
-            separator.trailingAnchor.constraint(equalTo: header.trailingAnchor),
+            separator.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 42),
+            separator.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: -42),
             separator.bottomAnchor.constraint(equalTo: header.bottomAnchor)
         ])
 
         updateHeader()
         return header
-    }
-
-    private weak var headerEdge: NSView?
-
-    @objc private func updateHeaderEdge() {
-        headerEdge?.isHidden = scrollView.contentView.bounds.minY <= 0
     }
 
     private func buildScrollView() -> NSScrollView {
@@ -583,7 +665,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
 
         contentStack.orientation = .vertical
         contentStack.alignment = .centerX
-        contentStack.spacing = 16
+        contentStack.spacing = 22
         contentStack.edgeInsets = NSEdgeInsets(top: 6, left: 0, bottom: 22, right: 0)
         contentStack.translatesAutoresizingMaskIntoConstraints = false
 
@@ -622,7 +704,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         } else {
             selectedDisplayIndex = min(selectedDisplayIndex, max(0, scannedDisplays.count - 1))
         }
-        if selectedSettingsPage == .overview || selectedSettingsPage == .displays { reloadCurrentPage() }
+        if selectedSettingsPage == .tools || selectedSettingsPage == .displays { reloadCurrentPage() }
     }
 
     private func refreshDisplaysAfterStateChange() {
@@ -663,7 +745,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
     private func addContent(_ view: NSView) {
         contentStack.addArrangedSubview(view)
         view.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
-        if view === portManagementView || view === applicationUninstallerView {
+        if view is PortManagementView || view is ApplicationUninstallerView {
             view.heightAnchor.constraint(equalTo: scrollView.contentView.heightAnchor, constant: -28).isActive = true
         }
     }
@@ -671,9 +753,21 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
     private func reloadCurrentPage() {
         updateSidebarSelection()
         updateHeader()
+        let home = selectedSettingsPage == .overview
+        overview.isHidden = !home
+        pageArea?.isHidden = home
+        navigation.selection = home ? 0 : selectedSettingsPage == .ports ? 1 : selectedSettingsPage == .activity ? 3 : selectedSettingsPage == .preferences ? -1 : 2
+        systemBasicInfoValueLabels.removeAll()
         switch selectedSettingsPage {
-        case .overview:
-            reloadSystemOverviewSettings()
+        case .overview, .tools, .activity:
+            contentStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+            if selectedSettingsPage == .tools {
+                addContent(quickActions())
+            } else if selectedSettingsPage == .activity {
+                addContent(systemChartsSection())
+                addContent(systemBasicInfoSection())
+                if let latestSnapshot { updateSystemBasicInfoLabels(latestSnapshot) }
+            }
         case .preferences:
             reloadGeneralSettings()
         case .displays:
@@ -695,6 +789,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
 
     private func updateHeader() {
         pageTitleLabel.stringValue = selectedSettingsPage.title
+        pageMark.image = MacAssistantUI.symbol(selectedSettingsPage.symbolName, pointSize: 22)
+        pageSummary.arrangedSubviews.forEach { $0.removeFromSuperview() }
         headerActions.arrangedSubviews.forEach { $0.removeFromSuperview() }
         func add(_ title: String, _ symbol: String, _ action: Selector, primary: Bool = false) {
             let button = MacTextButton(title: title, symbolName: symbol, role: primary ? .primary : .neutral)
@@ -703,7 +799,10 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
             headerActions.addArrangedSubview(button.glassAction())
         }
         switch selectedSettingsPage {
-        case .overview:
+        case .overview, .activity: break
+        case .tools:
+            add("剪贴板设置", "gearshape", #selector(openClipboardPreferences))
+            add("打开压缩包", "folder", #selector(chooseArchive))
             add("新建压缩包", "plus", #selector(createArchive))
         case .displays:
             headerActions.addArrangedSubview(MacGlassSurface(refreshDisplaysButton, placement: .action, radius: 16))
@@ -717,12 +816,14 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         case .preferences:
             add("权限与诊断", "lock.shield", #selector(showPermissions))
         case .ports:
+            pageSummary.addArrangedSubview(portManagementView.summary)
             headerActions.addArrangedSubview(portManagementView.pageActions)
         case .uninstall:
             headerActions.addArrangedSubview(applicationUninstallerView.pageActions)
         }
     }
 
+    @objc private func openClipboardPreferences() { selectPage(.clipboard) }
     @objc private func showHistory() { clipboardController.showHistoryPanel() }
 
     @objc private func showPermissions() {
@@ -757,15 +858,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
 
     private func updateSidebarSelection() {
         for (route, item) in sidebarItems {
-            let tint: NSColor
-            switch route {
-            case .clipboard, .finder: tint = .systemBlue
-            case .archive: tint = .systemOrange
-            case .displays: tint = .systemIndigo
-            case .ports: tint = .systemTeal
-            case .uninstall: tint = .systemPurple
-            case .preferences, .overview: tint = .secondaryLabelColor
-            }
+            let tint = MacAssistantUI.Color.accentText
             item.setSelected(route == (highlightedRoute ?? selectedSettingsPage), accentColor: tint)
         }
     }
@@ -792,6 +885,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
             highlightedRoute = nil
             updateSidebarSelection()
             window?.makeFirstResponder(nil)
+            if sidebarSurface?.isHidden == false { toggleSidebar() }
         default: return false
         }
         return true
@@ -886,56 +980,45 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         let stack = NSStackView()
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 12
         let external = scannedDisplays.filter { !$0.isBuiltIn && $0.isActive }.count
         let pending = store.pendingReconnects.count
         let displayDetail = pending > 0 ? "\(pending) 台等待恢复" : external > 0 ? "\(external) 台外接显示器 · 亮度与分辨率" : "分辨率与连接"
-        let actions: [(String, String, ControlCenterRoute, NSColor)] = [
-            ("剪贴板历史", clipboardSummary, .clipboard, .systemBlue),
-            ("查端口占用", "按端口、应用或 PID 查找", .ports, .systemTeal),
-            ("打开压缩包", "预览与解压", .archive, .systemOrange),
-            ("调节显示器", displayDetail, .displays, pending > 0 ? .systemOrange : .systemIndigo),
-            ("管理右键菜单", store.contextMenu.enabled ? "编辑 Finder 操作" : "右键菜单已关闭", .finder, .systemBlue),
-            ("卸载应用", "检查关联文件", .uninstall, .systemPurple)
+        let actions: [(ControlCenterRoute, String)] = [
+            (.clipboard, clipboardSummary),
+            (.ports, "按端口、应用或 PID 查找进程"),
+            (.archive, "压缩选项、文件关联与快捷操作"),
+            (.displays, displayDetail),
+            (.finder, store.contextMenu.enabled ? "编辑 Finder 操作与顺序" : "右键菜单已关闭"),
+            (.uninstall, "检查应用大小与关联文件")
         ]
-        for (index, group) in [actions.prefix(2), actions.dropFirst(2)].enumerated() {
-            let row = NSStackView()
-            row.distribution = .fillEqually
-            row.spacing = 12
-            stack.addArrangedSubview(row)
-            row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-            for (title, detail, route, tint) in group {
-                let tile = MacActionTile(title: title, detail: detail, symbol: route.symbolName, tint: tint, compact: index == 1)
-                if route == .clipboard { clipboardTile = tile }
-                tile.onActivate = { [weak self] in
-                    guard let self else { return }
-                    switch route {
-                    case .clipboard: self.showHistory()
-                    case .archive: self.chooseArchive()
-                    case .ports: self.selectPage(route); self.portManagementView.focusSearch()
-                    default: self.selectPage(route)
-                    }
-                }
-                row.addArrangedSubview(tile)
+        stack.spacing = 0
+        for (index, (route, detail)) in actions.enumerated() {
+            let tile = MacActionTile(title: route == .clipboard ? "剪贴板历史" : route.title, detail: detail, symbol: route.symbolName)
+            if route == .clipboard { clipboardTile = tile }
+            tile.onActivate = { [weak self] in
+                if route == .clipboard { self?.showHistory(); return }
+                self?.selectPage(route)
+                if route == .ports { self?.portManagementView.focusSearch() }
             }
+            tile.contextActions = { [weak self] in
+                let menu = NSMenu()
+                menu.addAction(route == .clipboard ? "剪贴板设置" : "打开" + route.title) { [weak self] in self?.selectPage(route) }
+                if route == .clipboard { menu.addAction("打开历史") { [weak self] in self?.showHistory() } }
+                if route == .archive {
+                    menu.addAction("打开压缩包") { [weak self] in self?.chooseArchive() }
+                    menu.addAction("新建压缩包") { [weak self] in self?.createArchive() }
+                }
+                return menu
+            }
+            if index > 0 {
+                let divider = MacAssistantUI.separator()
+                stack.addArrangedSubview(divider)
+                divider.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+            }
+            stack.addArrangedSubview(tile)
+            tile.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         }
-        return stack
-    }
-
-    private func reloadSystemOverviewSettings() {
-        contentStack.arrangedSubviews.forEach { view in
-            contentStack.removeArrangedSubview(view)
-            view.removeFromSuperview()
-        }
-        systemBasicInfoValueLabels.removeAll()
-        previousSystemProcessorTicks = nil
-
-        let snapshot = SystemInfoProvider.snapshot()
-        addContent(quickActions())
-        addContent(systemChartsSection())
-        addContent(systemBasicInfoSection(snapshot: snapshot))
-        applySystemOverviewSnapshot(snapshot)
-        updateSystemOverviewTimer()
+        return section(title: "", rows: [stack])
     }
 
     private func reloadClipboardSettings() {
@@ -1204,6 +1287,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
 
     private func ddcQuickControlRow(setting: DDCQuickSetting, display: DisplaySnapshot) -> NSView {
         let slider = MacSliderControl(value: Double(setting.defaultValue), minValue: 0, maxValue: 100, target: self, action: #selector(ddcSliderChanged(_:)))
+        slider.setAccessibilityLabel(setting.title)
         slider.tag = setting.rawValue
         slider.isEnabled = canUseDDC(display: display)
         slider.translatesAutoresizingMaskIntoConstraints = false
@@ -1250,26 +1334,26 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         return row
     }
 
-    private func systemBasicInfoSection(snapshot: SystemInfoSnapshot) -> NSView {
+    private func systemBasicInfoSection() -> NSView {
         return section(title: "电脑基本信息", rows: [
             systemInfoGridRow(items: [
-                ("computerName", "电脑名称", snapshot.computerName),
-                ("modelIdentifier", "机型标识", snapshot.modelIdentifier),
-                ("cpuBrand", "CPU", snapshot.cpuBrand),
-                ("processorCount", "核心", "\(snapshot.activeProcessorCount) 可用 / \(snapshot.processorCount) 总数"),
-                ("physicalMemory", "内存", formatBytes(snapshot.physicalMemoryBytes)),
-                ("operatingSystem", "macOS", snapshot.operatingSystem),
-                ("hostName", "主机名", snapshot.hostName),
-                ("uptime", "运行时间", formatUptime(snapshot.uptimeSeconds))
+                ("computerName", "电脑名称", "—"),
+                ("modelIdentifier", "机型标识", "—"),
+                ("cpuBrand", "CPU", "—"),
+                ("processorCount", "核心", "—"),
+                ("physicalMemory", "内存", "—"),
+                ("operatingSystem", "macOS", "—"),
+                ("hostName", "主机名", "—"),
+                ("uptime", "运行时间", "—")
             ])
         ])
     }
 
     private func systemChartsSection() -> NSView {
-        let cpuChart = SystemMetricChartView(title: "CPU 使用率", tintColor: MacAssistantUI.Color.blue)
-        let loadChart = SystemMetricChartView(title: "系统负载", tintColor: MacAssistantUI.Color.amber)
-        let memoryChart = SystemMetricChartView(title: "内存使用率", tintColor: MacAssistantUI.Color.purple)
-        let diskChart = SystemMetricChartView(title: "系统磁盘", tintColor: MacAssistantUI.Color.green)
+        let cpuChart = SystemMetricChartView(title: "CPU 使用率", tintColor: MacAssistantUI.Color.accent)
+        let loadChart = SystemMetricChartView(title: "系统负载", tintColor: .secondaryLabelColor)
+        let memoryChart = SystemMetricChartView(title: "内存使用率", tintColor: MacAssistantUI.Color.accent)
+        let diskChart = SystemMetricChartView(title: "系统磁盘", tintColor: .labelColor)
         systemCPUChartView = cpuChart
         systemLoadChartView = loadChart
         systemMemoryChartView = memoryChart
@@ -1319,12 +1403,12 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         let card = LayerBackedView()
         card.heightAnchor.constraint(greaterThanOrEqualToConstant: 52).isActive = true
 
-        let titleLabel = MacAssistantUI.caption(title, size: 11)
-        titleLabel.font = .systemFont(ofSize: 11, weight: .semibold)
+        let titleLabel = MacAssistantUI.caption(title, size: 13)
+        titleLabel.font = .systemFont(ofSize: 13, weight: .medium)
         titleLabel.textColor = .secondaryLabelColor
 
         let valueLabel = NSTextField(wrappingLabelWithString: value)
-        valueLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+        valueLabel.font = .systemFont(ofSize: 16, weight: .semibold)
         valueLabel.textColor = .labelColor
         valueLabel.lineBreakMode = .byTruncatingMiddle
         valueLabel.maximumNumberOfLines = 2
@@ -1369,61 +1453,81 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         return "\(minutes) 分钟"
     }
 
-    private func updateSystemOverviewTimer() {
-        if selectedSettingsPage == .overview && window?.isVisible == true {
-            startSystemOverviewTimer()
-        } else {
-            stopSystemOverviewTimer()
-        }
+    func windowDidChangeOcclusionState(_ notification: Notification) { updateSystemOverviewTimer() }
+    func windowDidMiniaturize(_ notification: Notification) { stopSystemOverviewTimer() }
+    func windowDidDeminiaturize(_ notification: Notification) { updateSystemOverviewTimer() }
+
+    @objc private func screenPowerChanged(_ notification: Notification) {
+        screensAsleep = notification.name == NSWorkspace.screensDidSleepNotification
+        updateSystemOverviewTimer()
     }
 
-    private func startSystemOverviewTimer() {
-        guard systemOverviewTimer == nil else {
-            return
+    private var canSample: Bool {
+        guard !screensAsleep, let window, window.isVisible, !window.isMiniaturized, window.occlusionState.contains(.visible) else { return false }
+        return selectedSettingsPage == .overview || selectedSettingsPage == .activity
+    }
+
+    private var samplingInterval: TimeInterval {
+        let system = ProcessInfo.processInfo
+        return system.isLowPowerModeEnabled || system.thermalState == .serious || system.thermalState == .critical ? 2 : 1
+    }
+
+    private func updateSystemOverviewTimer() {
+        guard canSample else { stopSystemOverviewTimer(); return }
+        let interval = samplingInterval
+        guard systemOverviewTimer?.timeInterval != interval else { return }
+        systemOverviewTimer?.invalidate()
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            if timer.timeInterval != self.samplingInterval {
+                self.updateSystemOverviewTimer()
+            } else {
+                self.refreshCurrentSystemOverviewSample()
+            }
         }
-        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
-            self?.refreshCurrentSystemOverviewSample()
-        }
+        timer.tolerance = interval * 0.15
         systemOverviewTimer = timer
         RunLoop.main.add(timer, forMode: .common)
+        refreshCurrentSystemOverviewSample()
     }
 
     private func stopSystemOverviewTimer() {
+        guard systemOverviewTimer != nil else { return }
         systemOverviewTimer?.invalidate()
         systemOverviewTimer = nil
+        sampleGeneration &+= 1
+        previousSystemProcessorTicks = nil
+        overview.pause()
     }
 
     private func refreshCurrentSystemOverviewSample() {
-        guard selectedSettingsPage == .overview, window?.isVisible == true else {
-            stopSystemOverviewTimer()
-            return
-        }
-        guard !isSystemOverviewSampling else {
-            return
-        }
+        guard canSample else { stopSystemOverviewTimer(); return }
+        guard !isSystemOverviewSampling else { return }
         isSystemOverviewSampling = true
-        systemOverviewQueue.async { [weak self] in
-            let snapshot = SystemInfoProvider.snapshot()
+        let generation = sampleGeneration
+        let showProcesses = selectedSettingsPage == .overview
+        systemOverviewQueue.async { [weak self, provider, processes] in
+            let snapshot = provider.sample()
+            let active = showProcesses ? processes.sample(generation: generation, now: snapshot.uptimeSeconds) : nil
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.isSystemOverviewSampling = false
-                guard self.selectedSettingsPage == .overview, self.window?.isVisible == true else {
-                    self.stopSystemOverviewTimer()
-                    return
-                }
+                guard self.canSample, generation == self.sampleGeneration else { return }
                 self.applySystemOverviewSnapshot(snapshot)
+                if let active { self.overview.updateProcesses(active) }
             }
         }
     }
 
     private func applySystemOverviewSnapshot(_ snapshot: SystemInfoSnapshot) {
-        updateSystemBasicInfoLabels(snapshot)
-
+        latestSnapshot = snapshot
+        overview.update(snapshot)
         let cpuPercent = SystemInfoProvider.cpuUsagePercent(
-            previous: previousSystemProcessorTicks,
-            current: snapshot.processorTicks
+            previous: previousSystemProcessorTicks, current: snapshot.processorTicks
         )
         previousSystemProcessorTicks = snapshot.processorTicks
+        guard selectedSettingsPage == .activity else { return }
+        updateSystemBasicInfoLabels(snapshot)
 
         let loadValue = snapshot.loadAverage.first
         let loadPercent = normalizedLoadPercent(snapshot: snapshot)
@@ -1433,7 +1537,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         systemCPUChartView?.append(
             sample: cpuPercent,
             valueText: formatChartPercent(cpuPercent),
-            detailText: cpuPercent == nil ? "正在采样…" : "最近 60 秒"
+            detailText: cpuPercent == nil ? "正在采样…" : "最近 60 次采样"
         )
         systemLoadChartView?.append(
             sample: loadPercent,
@@ -1579,9 +1683,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         return section(title: "权限管理", rows: [
             permissionRow(
                 symbolName: "accessibility",
-                accentColor: MacAssistantUI.Color.blue,
+                accentColor: MacAssistantUI.Color.accent,
                 title: "辅助功能",
-                detail: "受影响：剪贴板双击粘贴、快捷键粘贴、自动向当前应用发送粘贴快捷键。",
+                detail: "受影响：剪贴板单击粘贴、快捷键粘贴、自动向当前应用发送粘贴快捷键。",
                 statusTitle: accessibilityGranted ? "已授权" : "未授权",
                 statusKind: accessibilityGranted ? .granted : .needed,
                 buttonTitle: accessibilityGranted ? "打开设置" : "引导授权",
@@ -1798,10 +1902,11 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         let row = NSView()
         row.translatesAutoresizingMaskIntoConstraints = false
         row.heightAnchor.constraint(equalToConstant: 42).isActive = true
+        row.identifier = NSUserInterfaceItemIdentifier("finder-row-" + item.id.rawValue)
 
         let icon = NSImageView()
         icon.image = MacAssistantUI.symbol(item.id.symbolName, pointSize: level == 0 ? 15 : 14, weight: .regular)
-        icon.contentTintColor = level == 0 ? .systemBlue : .secondaryLabelColor
+        icon.contentTintColor = level == 0 ? .labelColor : .secondaryLabelColor
         icon.translatesAutoresizingMaskIntoConstraints = false
 
         let title = NSTextField(labelWithString: item.id.title)
@@ -2216,12 +2321,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
     }
 
     private func section(title: String, rows: [NSView]) -> NSView {
-        let box = LayerBackedView(
-            backgroundColor: MacAssistantUI.Color.card,
-            cornerRadius: 16,
-            borderColor: MacAssistantUI.Color.separator,
-            borderWidth: 1
-        )
+        let box = LayerBackedView(backgroundColor: MacAssistantUI.Color.card, cornerRadius: 18)
 
         let stack = NSStackView()
         stack.orientation = .vertical
@@ -2241,13 +2341,13 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         }
 
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 16),
-            stack.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -16),
-            stack.topAnchor.constraint(equalTo: box.topAnchor),
-            stack.bottomAnchor.constraint(equalTo: box.bottomAnchor)
+            stack.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 20),
+            stack.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -20),
+            stack.topAnchor.constraint(equalTo: box.topAnchor, constant: 6),
+            stack.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -6)
         ])
         guard !title.isEmpty else { return box }
-        let label = MacAssistantUI.title(title, size: 13, weight: .semibold)
+        let label = MacAssistantUI.title(title, size: 18, weight: .semibold)
         let group = NSStackView(views: [label, box])
         group.orientation = .vertical
         group.alignment = .leading
@@ -2313,7 +2413,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         row.heightAnchor.constraint(greaterThanOrEqualToConstant: detail == nil ? 52 : 74).isActive = true
 
         let label = NSTextField(labelWithString: title)
-        label.font = .systemFont(ofSize: 13, weight: .semibold)
+        label.font = .systemFont(ofSize: 15, weight: .medium)
         label.translatesAutoresizingMaskIntoConstraints = false
         control.translatesAutoresizingMaskIntoConstraints = false
         if let accessibleControl = control as? NSControl {
@@ -2330,8 +2430,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         textStack.translatesAutoresizingMaskIntoConstraints = false
         textStack.addArrangedSubview(label)
         if let detail {
-            let detailLabel = MacAssistantUI.caption(detail, size: 12)
-            detailLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 406).isActive = true
+            let detailLabel = MacAssistantUI.caption(detail, size: 13)
+            detailLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 510).isActive = true
             textStack.addArrangedSubview(detailLabel)
         }
 
@@ -2520,10 +2620,29 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
 
     private func moveContextMenuItem(_ itemID: ContextMenuItemID, direction: ContextMenuMoveDirection) {
         var config = store.contextMenu.normalized()
-        _ = Self.moveContextMenuItem(itemID, items: &config.items, direction: direction)
+        guard Self.moveContextMenuItem(itemID, items: &config.items, direction: direction) else { return }
+        // Rebuilding also moves children of the reordered group. Match each
+        // visible row by identity so the whole group travels together.
+        func rows(_ view: NSView) -> [NSView] {
+            if view.identifier?.rawValue.hasPrefix("finder-row-") == true { return [view] }
+            return view.subviews.flatMap(rows)
+        }
+        var origins: [NSUserInterfaceItemIdentifier: CGFloat] = [:]
+        if MacMotion.enabled(in: contentStack) {
+            for row in rows(contentStack) {
+                if let key = row.identifier { origins[key] = row.convert(row.bounds, to: nil).midY }
+            }
+        }
         store.contextMenu = config
         onSave()
         reloadContextMenuSettings()
+        guard !origins.isEmpty else { return }
+        window?.layoutIfNeeded()
+        for row in rows(contentStack) {
+            guard let key = row.identifier, let old = origins[key], !row.visibleRect.isEmpty else { continue }
+            let offset = row.convert(row.bounds, to: nil).midY - old
+            if abs(offset) > 1 { MacMotion.appear(row, y: offset) }
+        }
     }
 
     private static func updateContextMenuItem(_ itemID: ContextMenuItemID, items: inout [ContextMenuItemConfig], update: (inout ContextMenuItemConfig) -> Void) -> Bool {
@@ -2947,7 +3066,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         日志目录: \(pathDiagnostic(AppPaths.logsDirectory))
 
         权限状态
-        辅助功能: \(AXIsProcessTrusted() ? "已授权" : "未授权")。影响剪贴板双击粘贴、快捷键粘贴、自动粘贴。
+        辅助功能: \(AXIsProcessTrusted() ? "已授权" : "未授权")。影响剪贴板单击粘贴、快捷键粘贴、自动粘贴。
         自动化: 需在系统设置中按目标应用确认。影响 Finder 或系统应用联动动作。
         Finder 扩展: 需在系统设置中启用。影响 Finder 右键菜单、压缩/解压、复制路径、新建文件入口。
         完全磁盘访问: 需在系统设置中手动开启。影响双击打开受保护目录或外置磁盘中的压缩包。
@@ -3207,9 +3326,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         guard refreshDisplaysButton.isEnabled else { return }
         refreshDisplaysButton.isEnabled = false
         refreshDisplays()
-        refreshDisplaysButton.spinOnce { [weak self] in
-            self?.refreshDisplaysButton.isEnabled = true
-        }
+        refreshDisplaysButton.spinOnce()
+        refreshDisplaysButton.isEnabled = true
     }
 
     @objc private func generalSettingsActionPressed(_ sender: MacTextButton) {
@@ -3475,9 +3593,12 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
     }
 
     @objc private func selectDisplayTab(_ sender: MacSegmentButton) {
+        guard sender.tag != selectedDisplayIndex else { return }
+        let direction: CGFloat = sender.tag > selectedDisplayIndex ? 1 : -1
         selectedDisplayIndex = sender.tag
         rebuildDisplayTabs()
         reloadSelectedDisplay()
+        MacMotion.appear(contentStack, x: direction * 10)
     }
 
     @objc private func selectSidebarPage(_ sender: SidebarNavItem) {
@@ -3490,7 +3611,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
             return
         }
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(diagnosticText(display: display, profile: profile), forType: .string)
+        guard NSPasteboard.general.setString(diagnosticText(display: display, profile: profile), forType: .string) else { return }
+        sender.confirmCopy()
         setDDCStatus("显示器详情已复制到剪贴板。")
     }
 
@@ -3806,7 +3928,7 @@ private final class PermissionStatusPill: NSView {
         case .needed:
             tint = MacAssistantUI.Color.amber
         case .manual:
-            tint = MacAssistantUI.Color.blue
+            tint = MacAssistantUI.Color.accent
         }
 
         let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: bounds.height / 2, yRadius: bounds.height / 2)

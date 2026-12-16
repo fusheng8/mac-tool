@@ -614,6 +614,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         self?.showArchiveSuccess(taskID: taskID, itemID: itemID, count: urls.count, resultURL: resultURL)
                     }
                 }
+            } catch ArchiveEngineError.cancelled {
+                DispatchQueue.main.async { [weak self] in self?.progressWindows[taskID]?.showCancelled() }
             } catch {
                 AppLogger.shared.error("右键菜单动作执行失败：\(rawAction)：\(error.localizedDescription)")
                 DispatchQueue.main.async {
@@ -666,6 +668,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 DispatchQueue.main.async { [weak self] in
                     self?.progressWindows[taskID]?.showSuccess(detail: "压缩已完成，共处理 \(urls.count) 项", resultURL: resultURL)
                 }
+            } catch ArchiveEngineError.cancelled {
+                DispatchQueue.main.async { [weak self] in self?.progressWindows[taskID]?.showCancelled() }
             } catch {
                 DispatchQueue.main.async { [weak self] in
                     self?.progressWindows[taskID]?.showError(detail: error.localizedDescription)

@@ -392,7 +392,7 @@ private extension ClipboardPreviewSupport {
 
     static func tintColor(for kind: ClipboardPreviewKind) -> NSColor {
         switch kind {
-        case .image, .url: return MacAssistantUI.Color.blue
+        case .image, .url: return MacAssistantUI.Color.accent
         case .richText, .markdown: return MacAssistantUI.Color.green
         case .json, .code: return MacAssistantUI.Color.purple
         case .table: return NSColor.systemTeal

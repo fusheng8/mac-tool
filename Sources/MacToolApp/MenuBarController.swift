@@ -103,13 +103,7 @@ final class MenuBarController {
     }
 
     private func statusIcon() -> NSImage? {
-        let sourceImage = Bundle.main.image(forResource: "StatusIconRingTemplate")
-            ?? Bundle.main.image(forResource: "StatusIconRingGray")
-            ?? NSImage(contentsOf: URL(fileURLWithPath: "Resources/StatusIconRingGray.png"))
-        let image = sourceImage?.copy() as? NSImage
-        image?.isTemplate = true
-        image?.size = NSSize(width: 18, height: 18)
-        return image
+        MacAssistantUI.monogram(width: 21, template: true)
     }
 
     private func statusSummary() -> String {
@@ -139,6 +133,7 @@ final class MenuBarController {
             clipboard.updateConfiguration()
             settingsWindowController?.recordingDidChange()
             rebuildMenu()
+            if let button = statusItem.button { MacMotion.pulse(button, scale: 0.88) }
         } catch {
             showAlert(title: "无法更新剪贴板记录", message: error.localizedDescription)
         }

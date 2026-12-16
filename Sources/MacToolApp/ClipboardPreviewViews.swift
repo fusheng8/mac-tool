@@ -93,7 +93,7 @@ class ClipboardPreviewCard: LayerBackedView {
         if let symbolName {
             let icon = NSImageView()
             icon.image = MacAssistantUI.symbol(symbolName, pointSize: 14, weight: .medium)
-            icon.contentTintColor = MacAssistantUI.Color.blue
+            icon.contentTintColor = MacAssistantUI.Color.accent
             icon.translatesAutoresizingMaskIntoConstraints = false
             header.addSubview(icon)
             NSLayoutConstraint.activate([
@@ -239,7 +239,7 @@ final class ClipboardPreviewTextView: ClipboardPreviewCard {
         let rules: [(String, NSColor)] = [
             (#""(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'"#, MacAssistantUI.Color.green),
             (#"\b\d+(?:\.\d+)?\b"#, MacAssistantUI.Color.purple),
-            (#"\b(class|struct|enum|func|let|var|if|else|for|while|return|import|try|catch|throw|guard|switch|case|default|public|private|final|static|async|await|true|false|null|nil)\b"#, MacAssistantUI.Color.blue)
+            (#"\b(class|struct|enum|func|let|var|if|else|for|while|return|import|try|catch|throw|guard|switch|case|default|public|private|final|static|async|await|true|false|null|nil)\b"#, MacAssistantUI.Color.accent)
         ]
 
         for (pattern, color) in rules {
@@ -464,10 +464,10 @@ final class ClipboardPreviewURLCardView: ClipboardPreviewCard {
     }
 
     private func setup() {
-        let iconWrap = LayerBackedView(backgroundColor: MacAssistantUI.Color.blue.withAlphaComponent(0.12), cornerRadius: 9)
+        let iconWrap = LayerBackedView(backgroundColor: MacAssistantUI.Color.accent.withAlphaComponent(0.12), cornerRadius: 9)
         let icon = NSImageView()
         icon.image = MacAssistantUI.symbol("link.circle.fill", pointSize: 28, weight: .regular)
-        icon.contentTintColor = MacAssistantUI.Color.blue
+        icon.contentTintColor = MacAssistantUI.Color.accent
         icon.translatesAutoresizingMaskIntoConstraints = false
         iconWrap.addSubview(icon)
 

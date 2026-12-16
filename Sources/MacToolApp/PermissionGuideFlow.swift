@@ -186,6 +186,7 @@ final class PermissionGuideFlow {
         MacGlassSurface.installPanel(in: panel, content: content)
         panel.setFrameOrigin(startFrame.origin)
         panel.makeKeyAndOrderFront(nil)
+        MacMotion.appear(content, y: 7)
         NSApp.activate(ignoringOtherApps: true)
         NSLog("%@", "权限引导 showPanel 完成：\(pane.title)")
         AppLogger.shared.info("权限引导浮窗已显示：\(pane.title)")
@@ -228,7 +229,7 @@ final class PermissionGuidePanelView: LayerBackedView {
         translatesAutoresizingMaskIntoConstraints = false
 
         let iconWrap = LayerBackedView(
-            backgroundColor: MacAssistantUI.Color.blue.withAlphaComponent(0.12),
+            backgroundColor: MacAssistantUI.Color.accent.withAlphaComponent(0.12),
             cornerRadius: 10
         )
         iconWrap.widthAnchor.constraint(equalToConstant: 38).isActive = true
@@ -236,7 +237,7 @@ final class PermissionGuidePanelView: LayerBackedView {
 
         let icon = NSImageView()
         icon.image = MacAssistantUI.symbol(pane.symbolName, pointSize: 18, weight: .semibold)
-        icon.contentTintColor = MacAssistantUI.Color.blue
+        icon.contentTintColor = MacAssistantUI.Color.accent
         icon.translatesAutoresizingMaskIntoConstraints = false
         iconWrap.addSubview(icon)
 
@@ -297,7 +298,7 @@ final class PermissionGuidePanelView: LayerBackedView {
 private final class PermissionAppDragView: LayerBackedView, NSDraggingSource {
     private let appURL: URL
     private let appIconTile = LayerBackedView(
-        backgroundColor: MacAssistantUI.Color.blue,
+        backgroundColor: MacAssistantUI.Color.accent,
         cornerRadius: 10
     )
     private let appIconImageView = NSImageView()
@@ -328,7 +329,7 @@ private final class PermissionAppDragView: LayerBackedView, NSDraggingSource {
 
         let dragIcon = NSImageView()
         dragIcon.image = MacAssistantUI.symbol("arrow.up.left.and.arrow.down.right", pointSize: 14, weight: .semibold)
-        dragIcon.contentTintColor = MacAssistantUI.Color.blue
+        dragIcon.contentTintColor = MacAssistantUI.Color.accent
         dragIcon.translatesAutoresizingMaskIntoConstraints = false
 
         addSubview(appIconTile)
@@ -356,6 +357,7 @@ private final class PermissionAppDragView: LayerBackedView, NSDraggingSource {
     }
 
     override func mouseDown(with event: NSEvent) {
+        MacMotion.pulse(appIconTile, scale: 0.91)
     }
 
     override func mouseDragged(with event: NSEvent) {
