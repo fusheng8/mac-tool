@@ -1,5 +1,6 @@
 import AppKit
 
+@MainActor
 enum ArchivePasswordPrompt {
     static func requestPassword(
         for archiveURL: URL,

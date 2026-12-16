@@ -42,7 +42,9 @@ enum SoftDisconnectError: LocalizedError {
     }
 }
 
-final class SoftDisconnectController {
+final class SoftDisconnectController: @unchecked Sendable {
+    // User actions, automatic reconciliation and recovery share a single mutation order.
+    let operationQueue = DispatchQueue(label: "mac-tool.display-operations", qos: .userInitiated)
     private let detector: DisplayDetector
     private let backend: any DisplayBackend
     private weak var store: ProfileStore?

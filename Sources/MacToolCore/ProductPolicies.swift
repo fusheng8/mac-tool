@@ -28,6 +28,26 @@ public enum DisplaySafetyPolicy {
 }
 
 public enum ClipboardPrivacyPolicy {
+    public static let knownPasswordManagerBundleIdentifiers: Set<String> = Set([
+        "com.1password.1password",
+        "com.1password.1password7",
+        "com.agilebits.onepassword7",
+        "com.bitwarden.desktop",
+        "org.keepassxc.keepassxc",
+        "com.dashlane.dashlanephonefinal",
+        "io.enpass.Enpass",
+        "com.lastpass.LastPass",
+        "com.nordsec.nordpass",
+        "com.roboform.mac"
+    ].map { $0.lowercased() })
+
+    public static func excludes(_ bundleID: String, custom: [String], skipPasswordManagers: Bool) -> Bool {
+        let key = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !key.isEmpty else { return false }
+        return (skipPasswordManagers && knownPasswordManagerBundleIdentifiers.contains(key))
+            || custom.contains { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == key }
+    }
+
     public static let defaultRetentionDays = 30
     public static let migrationBatchSize = 50
     public static let sensitiveMarkers: Set<String> = [

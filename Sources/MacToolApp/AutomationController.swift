@@ -53,16 +53,21 @@ enum DisplayReconfigurationPolicy {
     }
 }
 
-final class AutomationController {
+final class AutomationController: @unchecked Sendable {
     private let store: ProfileStore
     private let disconnect: SoftDisconnectController
     private let logger: AppLogger
-    private let queue = DispatchQueue(label: "com.fusheng.mac-tool.display-automation", qos: .userInitiated)
+    private var queue: DispatchQueue { disconnect.operationQueue }
     private var pendingDisplayChangeWorkItem: DispatchWorkItem?
     private var pendingSettledSafetyWorkItem: DispatchWorkItem?
     private var isMonitoringDisplayChanges = false
 
-    var onChange: (() -> Void)?
+    private let callbackLock = NSLock()
+    private var callback: (@Sendable () -> Void)?
+    var onChange: (@Sendable () -> Void)? {
+        get { callbackLock.withLock { callback } }
+        set { callbackLock.withLock { callback = newValue } }
+    }
 
     init(
         store: ProfileStore,

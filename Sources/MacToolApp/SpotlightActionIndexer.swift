@@ -7,10 +7,11 @@ enum SpotlightActionIdentifier {
     static let portManagement = "settings.portManagement"
 }
 
-final class SpotlightActionIndexer {
+@MainActor final class SpotlightActionIndexer {
+    static let shared = SpotlightActionIndexer()
     private let index = CSSearchableIndex(name: "MacAssistantActions")
 
-    func indexActions() {
+    func indexActions(completion: (@MainActor @Sendable (String?) -> Void)? = nil) {
         let attributeSet = CSSearchableItemAttributeSet(contentType: .item)
         attributeSet.title = "端口管理"
         attributeSet.displayName = "Mac助手 - 端口管理"
@@ -35,11 +36,17 @@ final class SpotlightActionIndexer {
         )
         item.expirationDate = .distantFuture
 
-        index.indexSearchableItems([item]) { error in
+        guard !DeveloperTool.all.isEmpty, CSSearchableIndex.isIndexingAvailable() else {
+            completion?("当前无法读取工具目录或 Spotlight 索引不可用。")
+            return
+        }
+        index.indexSearchableItems([item] + DeveloperTool.all.map { $0.searchItem }) { error in
+            let message = error?.localizedDescription
+            DispatchQueue.main.async { completion?(message) }
             if let error {
-                AppLogger.shared.error("Spotlight 端口管理索引失败：\(error.localizedDescription)")
+                AppLogger.shared.error("Spotlight 功能索引失败：\(error.localizedDescription)")
             } else {
-                AppLogger.shared.info("Spotlight 端口管理索引已更新")
+                AppLogger.shared.info("Spotlight 功能索引已更新")
             }
         }
     }

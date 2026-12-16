@@ -1,0 +1,96 @@
+[加密]
+random-token|随机令牌|Token generator|密码 随机字符串 password
+digest|文本哈希|Hash text|MD5 SHA1 SHA224 SHA256 SHA384 SHA512 SHA3 RIPEMD160 摘要
+bcrypt|Bcrypt 哈希与验证|bcrypt|加盐 密码 校验
+uuid|UUID 生成器|UUID generator|GUID v1 v3 v4 v5 nil
+ulid|ULID 生成器|ULID generator|排序 标识符
+cipher|文本加密与解密|Encrypt decrypt|AES DES Rabbit RC4 TripleDES
+mnemonic|BIP39 助记词|BIP39 mnemonic|熵 词组 entropy
+hmac|HMAC 消息认证码|HMAC generator|哈希 密钥
+rsa|RSA 密钥对|RSA key pair generator|公钥 私钥 PEM
+password|密码强度分析|Password strength|熵 估算
+pdf|PDF 签名检查|PDF signature checker|签名 证书
+[转换器]
+date|日期与时间戳|Date time converter|Unix UTC 时区 ISO 时间转换
+base|整数进制转换|Integer base converter|二进制 十六进制 radix hex
+roman|罗马数字转换|Roman numerals|数字
+base64|Base64 文本编解码|Base64 string converter|编码 解码 文本
+base64-file|Base64 文件转换|Base64 file converter|编码 解码 Data URI
+color|颜色转换|Color converter|RGB HSL HEX CMYK HSV 取色
+case|大小写与命名转换|Case converter|camel snake kebab pascal
+nato|北约拼读字母|Text to NATO alphabet|英文
+binary|文本与二进制|Text to binary|ASCII 字节
+unicode|Unicode 编解码|Text to Unicode|码点 字符
+yaml-json|YAML 转 JSON|YAML to JSON|yml
+yaml-toml|YAML 转 TOML|YAML to TOML|yml
+json-yaml|JSON 转 YAML|JSON to YAML|yml
+json-toml|JSON 转 TOML|JSON to TOML|配置
+list|列表批量转换|List converter|去重 排序 分隔符
+toml-json|TOML 转 JSON|TOML to JSON|配置
+toml-yaml|TOML 转 YAML|TOML to YAML|配置
+xml-json|XML 转 JSON|XML to JSON|标记
+json-xml|JSON 转 XML|JSON to XML|标记
+markdown|Markdown 转 HTML|Markdown to HTML|预览 打印 PDF
+[Web]
+url-codec|URL 编解码|URL encode decode|百分号 转义
+html|HTML 实体转义|HTML entities|编码 解码
+url|URL 解析|URL parser|域名 参数 query
+device|设备信息|Device information|系统 屏幕 浏览器
+basic-auth|Basic Auth 生成器|Basic authentication|HTTP 基本认证
+meta|社交分享标签|Open Graph meta tags|SEO Twitter 元数据
+otp|动态验证码|OTP generator validator|TOTP 2FA 双重认证
+mime|MIME 类型查询|MIME types|文件 扩展名
+jwt|JWT 解析|JWT parser|token header payload
+keyboard|键盘事件查看器|Keycode information|按键 键码
+slug|网址短名生成|Slugify string|链接 slug
+editor|HTML 可视化编辑器|HTML WYSIWYG editor|富文本
+ua|User Agent 解析|User agent parser|浏览器 UA
+http|HTTP 状态码|HTTP status codes|请求 响应
+json-diff|JSON 差异比较|JSON diff|对比 compare
+safelink|Outlook 安全链接解码|Outlook SafeLink decoder|原始链接
+[图片和视频]
+qr|二维码生成|QR code generator|qrcode 扫码
+wifi|Wi-Fi 二维码|WiFi QR code|无线网络
+svg|SVG 占位图|SVG placeholder generator|尺寸 图片
+camera|摄像录制|Camera recorder|相机 麦克风 拍照 录像
+[开发]
+git|Git 命令速查|Git cheatsheet|分支 备忘录 memo
+port|随机端口生成|Random port generator|TCP 端口号
+cron|Cron 表达式|Crontab generator|定时任务 解析
+json|JSON 格式化|JSON formatter|美化 prettify viewer
+json-min|JSON 压缩|JSON minify|精简
+json-csv|JSON 转 CSV|JSON to CSV|表格
+sql|SQL 格式化|SQL formatter|美化 prettify MySQL SQLite
+chmod|文件权限计算|Chmod calculator|Linux 八进制 权限
+docker|Docker Run 转 Compose|Docker run to Compose|容器
+xml|XML 格式化|XML formatter|美化
+yaml|YAML 格式化|YAML formatter|美化 yml
+email|邮箱地址规范化|Email normalizer|去重 邮件
+regex|正则表达式测试|Regex tester|匹配 正则 生成
+regex-reference|正则语法速查|Regex cheatsheet|正则表达式 备忘录
+[网络]
+subnet|IPv4 子网计算|IPv4 subnet calculator|CIDR 掩码
+ipv4|IPv4 地址转换|IPv4 address converter|整数 进制
+range|IPv4 范围展开|IPv4 range expander|IP 网段
+oui|MAC 地址厂商查询|MAC address lookup|OUI 网卡
+mac|MAC 地址生成|MAC address generator|随机 网卡
+ula|IPv6 本地地址生成|IPv6 ULA generator|前缀
+[数学]
+math|数学表达式计算|Math evaluator|函数 计算器
+eta|预计完成时间|ETA calculator|剩余 进度
+percent|百分比计算|Percentage calculator|增长率 比例
+[测量]
+timer|秒表|Chronometer stopwatch|计时器 分段
+temp|温度单位换算|Temperature converter|摄氏 华氏 开尔文
+benchmark|基准测试对比|Benchmark builder|统计 均值 方差
+[文本]
+lorem|占位文本生成|Lorem ipsum generator|段落 假文
+stats|文本统计|Text statistics|字符 字节 字数
+emoji|Emoji 选择器|Emoji picker|表情符号
+mask|字符串脱敏|String obfuscator|隐藏 遮罩 混淆
+diff|文本差异比较|Text diff|对比 compare
+numeronym|数字缩略词|Numeronym generator|i18n
+ascii|ASCII 艺术字|ASCII art generator|字体 FIGlet
+[数据]
+phone|电话号码解析|Phone parser and formatter|国家 区号 格式
+iban|IBAN 校验与解析|IBAN validator parser|银行 账号

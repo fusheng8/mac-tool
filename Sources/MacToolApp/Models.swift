@@ -552,6 +552,12 @@ struct ClipboardConfig: Codable, Hashable {
     var retentionDays: Int
     var pollIntervalMilliseconds: Int
     var structuredPreviewLimitKB: Int
+    var imageMB = 20
+    var recordMB = 30
+    var historyMB = 1024
+    var pauseUntil: Date?
+    var automaticOCR = false
+    var historyBytes: Int64 { Int64(historyMB) * 1_048_576 }
 
     static let defaultValue = ClipboardConfig(
         enabled: true,
@@ -578,7 +584,7 @@ struct ClipboardConfig: Codable, Hashable {
         case excludedBundleIdentifiers
         case retentionDays
         case pollIntervalMilliseconds
-        case structuredPreviewLimitKB
+        case structuredPreviewLimitKB, imageMB, recordMB, historyMB, pauseUntil, automaticOCR
     }
 
     init(
@@ -616,6 +622,11 @@ struct ClipboardConfig: Codable, Hashable {
         maxHistoryCount = Self.normalizedMaxHistoryCount(
             try container.decodeIfPresent(Int.self, forKey: .maxHistoryCount) ?? 1000
         )
+        imageMB = try container.decodeIfPresent(Int.self, forKey: .imageMB) ?? 20
+        recordMB = try container.decodeIfPresent(Int.self, forKey: .recordMB) ?? 30
+        historyMB = try container.decodeIfPresent(Int.self, forKey: .historyMB) ?? 1024
+        pauseUntil = try container.decodeIfPresent(Date.self, forKey: .pauseUntil)
+        automaticOCR = try container.decodeIfPresent(Bool.self, forKey: .automaticOCR) ?? false
         recordingPaused = try container.decodeIfPresent(Bool.self, forKey: .recordingPaused) ?? false
         excludeKnownPasswordManagers = try container.decodeIfPresent(Bool.self, forKey: .excludeKnownPasswordManagers) ?? true
         excludedBundleIdentifiers = try container.decodeIfPresent([String].self, forKey: .excludedBundleIdentifiers) ?? []
@@ -644,6 +655,10 @@ struct ClipboardConfig: Codable, Hashable {
 
     func normalized() -> ClipboardConfig {
         var result = self
+        result.recordMB = min(128, max(1, recordMB))
+        result.imageMB = min(result.recordMB, max(1, imageMB))
+        result.historyMB = min(32768, max(result.recordMB, historyMB))
+        if !recordingPaused { result.pauseUntil = nil }
         result.maxHistoryCount = Self.normalizedMaxHistoryCount(maxHistoryCount)
         result.retentionDays = Self.normalizedRetentionDays(retentionDays)
         result.pollIntervalMilliseconds = Self.normalizedPollIntervalMilliseconds(pollIntervalMilliseconds)
@@ -985,6 +1000,8 @@ struct ContextMenuItemConfig: Codable, Hashable, Identifiable {
 struct ContextMenuConfig: Codable, Hashable {
     var enabled: Bool
     var items: [ContextMenuItemConfig]
+    var shortcuts: [FinderShortcut]?
+    var fileToolsEnabled: Bool?
 
     static let defaultValue = ContextMenuConfig(
         enabled: true,
@@ -1040,7 +1057,8 @@ struct ContextMenuConfig: Codable, Hashable {
     func normalized() -> ContextMenuConfig {
         ContextMenuConfig(
             enabled: enabled,
-            items: Self.normalize(items: Self.migrateLegacyItems(items), defaults: Self.defaultValue.items)
+            items: Self.normalize(items: Self.migrateLegacyItems(items), defaults: Self.defaultValue.items),
+            shortcuts: shortcuts, fileToolsEnabled: fileToolsEnabled
         )
     }
 
@@ -1182,6 +1200,8 @@ struct ClipboardHistoryItem: Codable, Hashable, Identifiable {
     var storedTypes: [ClipboardStoredType]
     var isFavorite: Bool
     var metadata: ClipboardContentMetadata
+    var group: String?
+    var recognizedText: String?
 
     var hasFormattedContent: Bool {
         storedTypes.contains { $0.type != NSPasteboard.PasteboardType.string.rawValue }
@@ -1196,7 +1216,7 @@ struct ClipboardHistoryItem: Codable, Hashable, Identifiable {
         case previewText
         case storedTypes
         case isFavorite
-        case metadata
+        case metadata, group, recognizedText
     }
 
     init(
@@ -1231,11 +1251,13 @@ struct ClipboardHistoryItem: Codable, Hashable, Identifiable {
         previewText = try container.decodeIfPresent(String.self, forKey: .previewText) ?? ""
         storedTypes = try container.decodeIfPresent([ClipboardStoredType].self, forKey: .storedTypes) ?? []
         isFavorite = try container.decodeIfPresent(Bool.self, forKey: .isFavorite) ?? false
+        group = try container.decodeIfPresent(String.self, forKey: .group)
+        recognizedText = try container.decodeIfPresent(String.self, forKey: .recognizedText)
         metadata = try container.decodeIfPresent(ClipboardContentMetadata.self, forKey: .metadata) ?? .empty
     }
 }
 
-struct AppConfig: Codable {
+struct AppConfig: Codable, Sendable {
     static let currentSchemaVersion = 5
 
     var schemaVersion: Int

@@ -1,11 +1,12 @@
 import Foundation
 
 enum ControlCenterRoute: String, CaseIterable, Codable {
-    case overview, tools, activity, clipboard, archive, finder, displays, ports, uninstall, preferences
+    case overview, tools, developer, activity, clipboard, archive, finder, displays, ports, uninstall, preferences
 
     var title: String {
         switch self {
         case .tools: return "工具"
+        case .developer: return "开发者工具"
         case .activity: return "活动"
         case .overview: return "概览"
         case .clipboard: return "剪贴板设置"
@@ -21,6 +22,7 @@ enum ControlCenterRoute: String, CaseIterable, Codable {
     var symbolName: String {
         switch self {
         case .tools: return "square.grid.2x2"
+        case .developer: return "chevron.left.forwardslash.chevron.right"
         case .activity: return "waveform.path.ecg"
         case .overview: return "rectangle.grid.2x2"
         case .clipboard: return "doc.on.clipboard"
@@ -36,6 +38,7 @@ enum ControlCenterRoute: String, CaseIterable, Codable {
     private var keywords: String {
         switch self {
         case .tools: return "常用工具 tools"
+        case .developer: return "开发者工具 it-tools developer json base64 uuid 正则 二维码"
         case .activity: return "运行时间 活动监视器 activity uptime"
         case .overview: return "系统概览 电脑 信息 状态 本机 负载 内存 磁盘 cpu system overview load memory disk status"
         case .clipboard: return "剪切 复制 粘贴 收藏 历史 快捷键 暂停 记录 隐私 clipboard paste"
@@ -52,6 +55,7 @@ enum ControlCenterRoute: String, CaseIterable, Codable {
         if portNumber(query) != nil { return [.ports] }
         let words = query.lowercased().split(whereSeparator: \.isWhitespace)
         return allCases.filter { route in
+            if route == .developer && !words.isEmpty && DeveloperTool.all.contains(where: { $0.matches(query) }) { return true }
             let index = "\(route.title) \(route.keywords)".lowercased()
             return words.allSatisfy { index.contains($0) }
         }

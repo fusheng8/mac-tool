@@ -35,6 +35,24 @@ final class FinderSyncExtension: FIFinderSync {
                 menu.addItem(menuItem)
             }
         }
+        for shortcut in config.shortcuts ?? [] where shortcut.visible(context.selectedURLs) {
+            let item = NSMenuItem(title: shortcut.name, action: #selector(extraAction(_:)), keyEquivalent: "")
+            item.representedObject = shortcut.action
+            menu.addItem(item)
+        }
+        if config.fileToolsEnabled != false {
+            let tools = NSMenu()
+            for tool in FinderTool.allCases where tool.visible(context.selectedURLs) {
+                let item = NSMenuItem(title: tool.title, action: #selector(extraAction(_:)), keyEquivalent: "")
+                item.representedObject = tool.rawValue
+                tools.addItem(item)
+            }
+            if !tools.items.isEmpty {
+                let parent = NSMenuItem(title: "文件工具", action: nil, keyEquivalent: "")
+                parent.submenu = tools
+                menu.addItem(parent)
+            }
+        }
         guard !menu.items.isEmpty else {
             Self.logger.info("menu(for:) no enabled items")
             return nil
@@ -79,6 +97,12 @@ final class FinderSyncExtension: FIFinderSync {
         return FinderMenuVisibilityContext(menuKind: menuKind, selectedURLs: selectedURLs, archiveConfig: archiveConfig)
     }
 
+    @objc func extraAction(_ sender: NSMenuItem) {
+        guard let action = sender.representedObject as? String,
+              let url = try? Self.contextMenuActionURL(action: action, urls: selectedOrTargetedURLs()) else { NSSound.beep(); return }
+        NSWorkspace.shared.open(url)
+    }
+
     @objc func performMenuAction(_ sender: NSMenuItem) {
         guard let itemID = FinderContextMenuItemID(actionTag: sender.tag) else {
             return
@@ -106,7 +130,7 @@ final class FinderSyncExtension: FIFinderSync {
     }
 
     private func forwardActionToMainApp(itemID: FinderContextMenuItemID, urls: [URL]) throws {
-        let actionURL = try Self.contextMenuActionURL(itemID: itemID, urls: urls)
+        let actionURL = try Self.contextMenuActionURL(action: itemID.rawValue, urls: urls)
         if !NSWorkspace.shared.open(actionURL) {
             throw FinderActionRequestError.invalidEncoding
         }
@@ -132,7 +156,7 @@ final class FinderSyncExtension: FIFinderSync {
         return URL(fileURLWithPath: "/Users/\(NSUserName())", isDirectory: true)
     }
 
-    private static func contextMenuActionURL(itemID: FinderContextMenuItemID, urls: [URL]) throws -> URL {
+    private static func contextMenuActionURL(action: String, urls: [URL]) throws -> URL {
         guard let credentialURL = FinderConfigPaths.bridgeCredentialURLs.first(where: {
             FileManager.default.fileExists(atPath: $0.path)
         }) else {
@@ -140,7 +164,7 @@ final class FinderSyncExtension: FIFinderSync {
         }
         let key = try BridgeCredentialFile.read(at: credentialURL)
         let request = FinderActionRequest(
-            action: itemID.rawValue,
+            action: action,
             paths: Array(urls.prefix(100)).map { $0.standardizedFileURL.path }
         )
         return try FinderActionCodec.makeURL(request: request, keyData: key)
@@ -533,6 +557,8 @@ private struct FinderTargetApplicationConfig: Codable, Hashable {
 private struct FinderContextMenuConfig: Codable, Hashable {
     var enabled: Bool
     var items: [FinderContextMenuItemConfig]
+    var shortcuts: [FinderShortcut]?
+    var fileToolsEnabled: Bool?
 
     static func load() -> FinderContextMenuConfig {
         for url in FinderConfigPaths.urls {
@@ -547,7 +573,8 @@ private struct FinderContextMenuConfig: Codable, Hashable {
     func normalized() -> FinderContextMenuConfig {
         FinderContextMenuConfig(
             enabled: enabled,
-            items: Self.normalize(items: Self.migrateLegacyItems(items), defaults: Self.defaultValue.items)
+            items: Self.normalize(items: Self.migrateLegacyItems(items), defaults: Self.defaultValue.items),
+            shortcuts: shortcuts, fileToolsEnabled: fileToolsEnabled
         )
     }
 

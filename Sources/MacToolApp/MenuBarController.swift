@@ -1,7 +1,9 @@
 import AppKit
 import Foundation
 
-final class MenuBarController {
+@MainActor
+final class MenuBarController: NSObject, NSMenuDelegate {
+    private var finderEnabled: Bool?
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let store: ProfileStore
     private let detector: DisplayDetector
@@ -44,6 +46,8 @@ final class MenuBarController {
         self.onOpenPortManagement = onOpenPortManagement
         self.onCheckForUpdates = onCheckForUpdates
         self.onConfigurationChanged = onConfigurationChanged
+        super.init()
+        clipboard.onResume = { [weak self] in self?.settingsWindowController?.recordingDidChange(); self?.rebuildMenu() }
         NotificationCenter.default.addObserver(self, selector: #selector(updateSummary),
             name: .clipboardHistoryDidChange, object: nil)
         configureStatusButton()
@@ -54,21 +58,49 @@ final class MenuBarController {
         statusItem.menu?.items.first?.title = statusSummary()
     }
 
+    func menuWillOpen(_ menu: NSMenu) {
+        updateSummary()
+        SystemCapabilities.finderExtensionStatus { [weak self] enabled in
+            self?.finderEnabled = enabled
+            self?.updateSummary()
+        }
+    }
+
     func rebuildMenu() {
         let menu = NSMenu()
-        let summary = NSMenuItem(title: statusSummary(), action: nil, keyEquivalent: "")
-        summary.isEnabled = false
+        menu.delegate = self
+        let summary = actionItem(statusSummary(), #selector(openStatus), nil)
+        summary.toolTip = "查看需要处理的项目"
         menu.addItem(summary)
         menu.addItem(.separator())
 
         let history = actionItem("打开剪贴板历史", #selector(openClipboardHistory), nil)
         history.image = MacAssistantUI.symbol("clock.arrow.circlepath")
         menu.addItem(history)
+        menu.addAction("压缩与解压任务") { ArchiveTaskCenter.shared.show() }
         if store.clipboard.enabled && store.backgroundTasksAllowed {
             let paused = store.clipboard.recordingPaused
             let pause = actionItem(paused ? "恢复剪贴板记录" : "暂停剪贴板记录", #selector(toggleRecording), nil)
             pause.image = MacAssistantUI.symbol(paused ? "play.circle" : "pause.circle")
             menu.addItem(pause)
+            if !paused {
+                let timed = NSMenu()
+                for minutes in [5, 30, 60] {
+                    timed.addAction("\(minutes) 分钟") { [weak self] in
+                        guard let self else { return }
+                        do {
+                            try self.store.updateConfig {
+                                $0.clipboard.recordingPaused = true
+                                $0.clipboard.pauseUntil = Date().addingTimeInterval(Double(minutes * 60))
+                            }
+                            self.clipboard.updateConfiguration()
+                            self.settingsWindowController?.recordingDidChange()
+                            self.rebuildMenu()
+                        } catch { MacDialog.message("无法暂停记录", error.localizedDescription) }
+                    }
+                }
+                menu.addItem(withTitle: "临时暂停", action: nil, keyEquivalent: "").submenu = timed
+            }
         }
         menu.addItem(.separator())
         for route in ControlCenterRoute.allCases {
@@ -107,15 +139,8 @@ final class MenuBarController {
     }
 
     private func statusSummary() -> String {
-        let clipboardText: String
-        if !store.clipboard.enabled {
-            clipboardText = "剪贴板关闭"
-        } else if store.clipboard.recordingPaused {
-            clipboardText = "剪贴板暂停记录"
-        } else {
-            clipboardText = "剪贴板 \(clipboard.history.count) 条"
-        }
-        let finderText = store.contextMenu.enabled ? "右键菜单已启用" : "右键菜单关闭"
+        let clipboardText = "剪贴板 " + (clipboard.recordingStatus == "正在记录" ? "\(clipboard.history.count) 条" : clipboard.recordingStatus)
+        let finderText = !store.contextMenu.enabled ? "右键菜单关闭" : store.lastFinderSyncError != nil ? "Finder 配置同步失败" : finderEnabled == true ? "右键菜单已启用" : finderEnabled == false ? "Finder 扩展未启用" : "Finder 待确认"
         let pendingText = store.pendingReconnects.isEmpty ? nil : "\(store.pendingReconnects.count) 个显示器等待恢复"
         return ([clipboardText, finderText] + [pendingText].compactMap { $0 }).joined(separator: " · ")
     }
@@ -127,9 +152,20 @@ final class MenuBarController {
         return item
     }
 
+    @objc private func openStatus() {
+        if !store.pendingReconnects.isEmpty { openSettings(page: .displays) }
+        else if store.lastFinderSyncError != nil || (store.contextMenu.enabled && finderEnabled == false) { openSettings(page: .finder) }
+        else if !store.backgroundTasksAllowed { openSettings(page: .preferences) }
+        else if clipboard.recordingStatus != "正在记录" { openSettings(page: .clipboard) }
+        else { openSettings(page: .overview) }
+    }
+
     @objc private func toggleRecording() {
         do {
-            try store.updateConfig { $0.clipboard.recordingPaused.toggle() }
+            try store.updateConfig {
+                $0.clipboard.pauseUntil = nil
+                $0.clipboard.recordingPaused.toggle()
+            }
             clipboard.updateConfiguration()
             settingsWindowController?.recordingDidChange()
             rebuildMenu()
@@ -178,7 +214,7 @@ final class MenuBarController {
         clipboard.showHistoryPanel()
     }
 
-    func openSettings(page: ControlCenterRoute) {
+    func openSettings(page: ControlCenterRoute, port: Int? = nil, tool: DeveloperTool? = nil) {
         if page == .ports {
             onOpenPortManagement()
         }
@@ -202,6 +238,8 @@ final class MenuBarController {
             } onClose: {}
         }
         settingsWindowController?.selectPage(page)
+        if let port { settingsWindowController?.findPort(port) }
+        if let tool { settingsWindowController?.openDeveloperTool(tool) }
         if settingsWindowController?.window?.isVisible != true && settingsWindowController?.window?.isMiniaturized != true {
             settingsWindowController?.window?.center()
         }

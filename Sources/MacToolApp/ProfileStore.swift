@@ -281,15 +281,70 @@ final class ProfileStore: @unchecked Sendable {
     }
 
     func importConfig(from url: URL) throws {
-        let data = try Data(contentsOf: url)
-        let importedConfig = try decoder.decode(AppConfig.self, from: data)
-        guard ConfigurationRecoveryPolicy.canImport(
-            schemaVersion: importedConfig.schemaVersion,
-            currentVersion: AppConfig.currentSchemaVersion
-        ) else {
-            throw ProfileStoreError.unsupportedSchema(importedConfig.schemaVersion)
+        try restore(readBackup(url), scope: .all)
+    }
+
+    private var historyDirectory: URL {
+        configURL.deletingLastPathComponent().appendingPathComponent("ConfigurationHistory", isDirectory: true)
+    }
+
+    func backupHistory(in directory: URL? = nil) throws -> [URL] {
+        let folder = directory ?? historyDirectory
+        guard FileManager.default.fileExists(atPath: folder.path) else { return [] }
+        return try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            .filter { url in
+                guard url.lastPathComponent.hasPrefix("snapshot-"), url.pathExtension == "json",
+                      UUID(uuidString: String(url.deletingPathExtension().lastPathComponent.suffix(36))) != nil,
+                      let keys = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]) else { return false }
+                return keys.isRegularFile == true && keys.isSymbolicLink != true
+            }
+            .sorted { $0.lastPathComponent > $1.lastPathComponent }
+    }
+
+    private func snapshot(_ data: Data, in folder: URL) throws {
+        let stamp = Int64(Date().timeIntervalSince1970 * 1_000_000)
+        let url = folder.appendingPathComponent("snapshot-\(stamp)-\(UUID().uuidString).json")
+        try Self.secureAtomicWrite(data, to: url)
+        for old in try backupHistory(in: folder).dropFirst(10) {
+            try FileManager.default.removeItem(at: old)
         }
-        try updateConfig { $0 = importedConfig.normalized() }
+    }
+
+    func readBackup(_ url: URL, cloud: Bool = false) throws -> AppConfig {
+        let data: Data
+        if cloud {
+            var error: NSError?
+            var result: Result<Data, Error>?
+            NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &error) { source in
+                result = Result { try Data(contentsOf: source) }
+            }
+            if let error { throw error }
+            guard let value = try result?.get() else { throw ProfileStoreError.iCloudBackupMissing }
+            data = value
+        } else { data = try Data(contentsOf: url) }
+        return try withLock {
+            let imported: AppConfig
+            if cloud || (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["config"] != nil {
+                let envelope = try decoder.decode(ConfigurationBackupEnvelope.self, from: data)
+                guard envelope.version <= AppConfig.currentSchemaVersion else {
+                    throw ProfileStoreError.unsupportedSchema(envelope.version)
+                }
+                imported = envelope.config
+            } else {
+                imported = try decoder.decode(AppConfig.self, from: data)
+            }
+            guard ConfigurationRecoveryPolicy.canImport(schemaVersion: imported.schemaVersion, currentVersion: AppConfig.currentSchemaVersion)
+            else { throw ProfileStoreError.unsupportedSchema(imported.schemaVersion) }
+            return imported.normalized()
+        }
+    }
+
+    func restore(_ imported: AppConfig, scope: RestoreScope) throws {
+        try withLock {
+            let merged = scope.merge(imported, into: storedConfig)
+            try snapshot(encoder.encode(storedConfig), in: historyDirectory)
+            try commitConfig(merged)
+        }
     }
 
     func backupConfigToICloud() throws -> URL {
@@ -307,11 +362,16 @@ final class ProfileStore: @unchecked Sendable {
             createdAt: Date(),
             config: config
         )
-        let data = try encoder.encode(envelope)
+        let data = try withLock { try encoder.encode(envelope) }
         var coordinationError: NSError?
         var writeError: Error?
         NSFileCoordinator().coordinate(writingItemAt: backupURL, options: .forReplacing, error: &coordinationError) { coordinatedURL in
-            do { try Self.secureAtomicWrite(data, to: coordinatedURL) } catch { writeError = error }
+            do {
+                if FileManager.default.fileExists(atPath: coordinatedURL.path) {
+                    try self.snapshot(Data(contentsOf: coordinatedURL), in: directory.appendingPathComponent("History"))
+                }
+                try Self.secureAtomicWrite(data, to: coordinatedURL)
+            } catch { writeError = error }
         }
         if let coordinationError { throw coordinationError }
         if let writeError { throw writeError }
@@ -319,42 +379,13 @@ final class ProfileStore: @unchecked Sendable {
     }
 
     func syncConfigFromICloud() throws {
-        guard let backupURL = AppPaths.iCloudConfigBackupURL else { throw ProfileStoreError.iCloudUnavailable }
-        guard FileManager.default.fileExists(atPath: backupURL.path) else { throw ProfileStoreError.iCloudBackupMissing }
-        var coordinationError: NSError?
-        var readResult: Result<Data, Error>?
-        NSFileCoordinator().coordinate(readingItemAt: backupURL, options: [], error: &coordinationError) { coordinatedURL in
-            readResult = Result { try Data(contentsOf: coordinatedURL) }
-        }
-        if let coordinationError { throw coordinationError }
-        guard let data = try readResult?.get() else { throw ProfileStoreError.iCloudBackupMissing }
-        let envelope = try decoder.decode(ConfigurationBackupEnvelope.self, from: data)
-        guard envelope.version <= AppConfig.currentSchemaVersion else {
-            throw ProfileStoreError.unsupportedSchema(envelope.version)
-        }
-        guard ConfigurationRecoveryPolicy.canImport(
-            schemaVersion: envelope.config.schemaVersion,
-            currentVersion: AppConfig.currentSchemaVersion
-        ) else {
-            throw ProfileStoreError.unsupportedSchema(envelope.config.schemaVersion)
-        }
-        try updateConfig { $0 = envelope.config.normalized() }
+        guard let url = AppPaths.iCloudConfigBackupURL else { throw ProfileStoreError.iCloudUnavailable }
+        try restore(readBackup(url, cloud: true), scope: .all)
     }
 
     func iCloudBackupDifferenceSummary() throws -> String {
-        guard let backupURL = AppPaths.iCloudConfigBackupURL,
-              FileManager.default.fileExists(atPath: backupURL.path) else {
-            throw ProfileStoreError.iCloudBackupMissing
-        }
-        let envelope = try decoder.decode(ConfigurationBackupEnvelope.self, from: Data(contentsOf: backupURL))
-        let current = config
-        let formatter = ISO8601DateFormatter()
-        return """
-        备份时间：\(formatter.string(from: envelope.createdAt))
-        显示器配置：当前 \(current.profiles.count) 项 → 备份 \(envelope.config.profiles.count) 项
-        剪贴板：\(current.clipboard.enabled ? "开启" : "关闭") / \(current.clipboard.retentionDays) 天 → \(envelope.config.clipboard.enabled ? "开启" : "关闭") / \(envelope.config.clipboard.retentionDays) 天
-        Finder 菜单：\(current.contextMenu.enabled ? "开启" : "关闭") → \(envelope.config.contextMenu.enabled ? "开启" : "关闭")
-        """
+        guard let url = AppPaths.iCloudConfigBackupURL else { throw ProfileStoreError.iCloudUnavailable }
+        return try RestoreScope.difference(config, readBackup(url, cloud: true))
     }
 
     func saveConfig() throws {

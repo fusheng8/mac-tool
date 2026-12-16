@@ -29,6 +29,8 @@ final class ClipboardHistoryStore: @unchecked Sendable {
         var error: Error?
     }
 
+    // Access only inside the active GRDB queue. Values omit the lazy clipboard payloads.
+    private var cachedItems: [ClipboardHistoryItem]?
     private let stateLock = NSLock()
     private var storageState = StorageState()
     private var snapshot: StorageState { stateLock.withLock { storageState } }
@@ -49,11 +51,14 @@ final class ClipboardHistoryStore: @unchecked Sendable {
         var createdBlobDirectories: [URL] = []
         var deletedBlobDirectories: Set<URL> = []
         var deletedItemIDs: Set<String> = []
+        var inserted: [ClipboardHistoryItem] = []
+        var toggledFavorite: UUID?
     }
 
     var encryptionStatus: String {
         let state = snapshot
         if let initializationError = state.error { return "已暂停 · \(initializationError.localizedDescription)" }
+        guard state.databaseQueue != nil else { return "正在初始化…" }
         return state.crypto?.statusDescription ?? "已暂停"
     }
 
@@ -66,7 +71,8 @@ final class ClipboardHistoryStore: @unchecked Sendable {
         thumbnailCacheDirectory: URL = AppPaths.clipboardThumbnailCacheDirectory,
         legacyHistoryURL: URL? = AppPaths.clipboardHistoryURL,
         fileManager: FileManager = .default,
-        cryptoProvider: (any ClipboardCryptoProviding)? = nil
+        cryptoProvider: (any ClipboardCryptoProviding)? = nil,
+        openingQueue: DispatchQueue? = nil
     ) {
         self.rootDirectory = rootDirectory
         self.databaseURL = databaseURL
@@ -85,6 +91,16 @@ final class ClipboardHistoryStore: @unchecked Sendable {
         jsonDecoder.dateDecodingStrategy = .iso8601
 
         storageState.crypto = cryptoProvider
+        if let openingQueue {
+            // The controller queues all subsequent loads on this same serial queue.
+            openingQueue.async { self.openStorage() }
+        } else {
+            openStorage()
+        }
+    }
+
+    private func openStorage() {
+        clearThumbnailCache()
         do {
             try retryKeyAccess()
         } catch {
@@ -147,6 +163,7 @@ final class ClipboardHistoryStore: @unchecked Sendable {
             return
         }
         try databaseQueue.write { db in
+            cachedItems = nil
             try db.execute(sql: "DELETE FROM clipboard_contents")
             try db.execute(sql: "DELETE FROM clipboard_items")
         }
@@ -157,23 +174,26 @@ final class ClipboardHistoryStore: @unchecked Sendable {
     }
 
     func storageSize() -> Int64 {
-        let urls = [databaseURL, blobDirectory, thumbnailDirectory]
+        let urls = [databaseURL, URL(fileURLWithPath: databaseURL.path + "-wal"),
+                    URL(fileURLWithPath: databaseURL.path + "-shm"), blobDirectory, thumbnailDirectory]
         return urls.reduce(0) { total, url in
             total + (Self.allocatedSize(at: url, fileManager: fileManager) ?? 0)
         }
     }
 
-    func loadHistory(maxHistoryCount: Int, retentionDays: Int) throws -> [ClipboardHistoryItem] {
+    func loadHistory(maxHistoryCount: Int, retentionDays: Int,
+                     byteLimit: Int64 = .max, firstPage: (@Sendable ([ClipboardHistoryItem]) -> Void)? = nil) throws -> [ClipboardHistoryItem] {
         _ = try requireCrypto()
         try migrateLegacySQLiteIfNeeded()
         try migrateLegacyJSONIfNeeded()
         try removeOrphanedBlobDirectories()
-        try prune(retentionDays: retentionDays)
-        try trim(maxHistoryCount: maxHistoryCount)
-        return try fetchItems()
+        try performWrite { db, journal in
+            try enforceLimits(db, journal: journal, retentionDays: retentionDays, maximum: maxHistoryCount, byteLimit: byteLimit)
+        }
+        return try fetchItems(firstPage: firstPage)
     }
 
-    func insert(_ item: ClipboardHistoryItem, maxHistoryCount: Int, retentionDays: Int) throws -> [ClipboardHistoryItem] {
+    func insert(_ item: ClipboardHistoryItem, maxHistoryCount: Int, retentionDays: Int, byteLimit: Int64 = .max) throws -> [ClipboardHistoryItem] {
         let crypto = try requireCrypto()
         let databaseQueue = try requireDatabase()
         try performWrite(databaseQueue: databaseQueue) { db, journal in
@@ -190,11 +210,15 @@ final class ClipboardHistoryStore: @unchecked Sendable {
                 sql: "SELECT id FROM clipboard_items WHERE contentHash = ?",
                 arguments: [hash]
             )
+            if let id = duplicateIDs.first, let payload = try Data.fetchOne(db, sql: "SELECT encryptedItem FROM clipboard_items WHERE id = ?", arguments: [id]) {
+                let old = try jsonDecoder.decode(ClipboardHistoryItem.self, from: crypto.open(payload))
+                storedItem.group = storedItem.group ?? old.group
+                storedItem.recognizedText = storedItem.recognizedText ?? old.recognizedText
+            }
             try deleteItems(db, ids: duplicateIDs, journal: journal)
             try insertItem(db, storedItem, crypto: crypto, contentHash: hash, journal: journal)
+            try enforceLimits(db, journal: journal, retentionDays: retentionDays, maximum: maxHistoryCount, byteLimit: byteLimit)
         }
-        try prune(retentionDays: retentionDays)
-        try trim(maxHistoryCount: maxHistoryCount)
         try secureDatabaseFiles()
         return try fetchItems()
     }
@@ -207,6 +231,10 @@ final class ClipboardHistoryStore: @unchecked Sendable {
         let safeLimit = max(0, limit)
         let normalizedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
             .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+        let tokens = normalizedQuery.split(separator: " ").map(String.init)
+        let day = DateFormatter()
+        day.calendar = Calendar(identifier: .gregorian)
+        day.dateFormat = "yyyy-MM-dd"
         return items.lazy.filter { item in
             if filter.favoritesOnly && !item.isFavorite { return false }
             if let key = filter.applicationKey {
@@ -215,37 +243,50 @@ final class ClipboardHistoryStore: @unchecked Sendable {
             }
             guard !normalizedQuery.isEmpty else { return true }
             let searchable = ([
-                item.previewText,
+                item.previewText, item.recognizedText ?? "", item.group ?? "",
                 item.plainText,
                 item.metadata.detailText,
                 item.sourceApplicationName
             ] + item.metadata.fileNames + item.metadata.sourcePaths)
                 .joined(separator: "\n")
                 .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
-            return searchable.contains(normalizedQuery)
+            if normalizedQuery.hasPrefix("group:"), item.isFavorite,
+               item.group?.lowercased() == String(normalizedQuery.dropFirst(6)) { return true }
+            if searchable.contains(normalizedQuery) { return true }
+            return tokens.allSatisfy { word in
+                if word.hasPrefix("date:") { return day.string(from: item.createdAt) == word.dropFirst(5) }
+                if word.hasPrefix("app:") { return (item.sourceApplicationName + item.sourceBundleIdentifier).lowercased().contains(String(word.dropFirst(4))) }
+                if word.hasPrefix("type:") { return item.metadata.contentType.contains(String(word.dropFirst(5))) }
+                if word.hasPrefix("group:") { return item.isFavorite && item.group?.lowercased() == String(word.dropFirst(6)) }
+                return searchable.contains(word)
+            }
         }.prefix(safeLimit).map { $0 }
     }
 
     func loadStoredTypes(itemID: UUID) throws -> [ClipboardStoredType] {
         let crypto = try requireCrypto()
         return try requireDatabase().read { db in
-            let rows = try Row.fetchAll(
-                db,
-                sql: "SELECT storageMode, encryptedData, blobFileName FROM clipboard_contents WHERE itemId = ? ORDER BY sortOrder",
-                arguments: [itemID.uuidString]
-            )
-            return try rows.map { row in
-                let mode: String = row["storageMode"]
-                let encrypted: Data
-                if mode == "inline" {
-                    guard let data: Data = row["encryptedData"] else { throw ClipboardCryptoError.invalidCiphertext }
-                    encrypted = data
-                } else {
-                    guard let fileName: String = row["blobFileName"] else { throw ClipboardCryptoError.invalidCiphertext }
-                    encrypted = try Data(contentsOf: blobDirectory.appendingPathComponent(fileName))
-                }
-                return try jsonDecoder.decode(ClipboardStoredType.self, from: crypto.open(encrypted))
+            try loadStoredTypes(db, itemID: itemID, crypto: crypto)
+        }
+    }
+
+    private func loadStoredTypes(_ db: Database, itemID: UUID, crypto: any ClipboardCryptoProviding) throws -> [ClipboardStoredType] {
+        let rows = try Row.fetchAll(
+            db,
+            sql: "SELECT storageMode, encryptedData, blobFileName FROM clipboard_contents WHERE itemId = ? ORDER BY sortOrder",
+            arguments: [itemID.uuidString]
+        )
+        return try rows.map { row in
+            let mode: String = row["storageMode"]
+            let encrypted: Data
+            if mode == "inline" {
+                guard let data: Data = row["encryptedData"] else { throw ClipboardCryptoError.invalidCiphertext }
+                encrypted = data
+            } else {
+                guard let fileName: String = row["blobFileName"] else { throw ClipboardCryptoError.invalidCiphertext }
+                encrypted = try Data(contentsOf: blobDirectory.appendingPathComponent(fileName))
             }
+            return try jsonDecoder.decode(ClipboardStoredType.self, from: crypto.open(encrypted))
         }
     }
 
@@ -257,7 +298,8 @@ final class ClipboardHistoryStore: @unchecked Sendable {
     }
 
     func toggleFavorite(_ itemID: UUID) throws -> [ClipboardHistoryItem] {
-        try requireDatabase().write { db in
+        try performWrite { db, journal in
+            journal.toggledFavorite = itemID
             try db.execute(
                 sql: "UPDATE clipboard_items SET isFavorite = CASE isFavorite WHEN 1 THEN 0 ELSE 1 END WHERE id = ?",
                 arguments: [itemID.uuidString]
@@ -321,48 +363,75 @@ final class ClipboardHistoryStore: @unchecked Sendable {
         try? fileManager.removeItem(at: thumbnailCacheDirectory)
     }
 
-    private func fetchItems(limit: Int? = nil) throws -> [ClipboardHistoryItem] {
+    func fetchItems(firstPage: (@Sendable ([ClipboardHistoryItem]) -> Void)? = nil) throws -> [ClipboardHistoryItem] {
         let crypto = try requireCrypto()
-        let rows = try requireDatabase().read { db -> [Row] in
-            if let limit {
-                return try Row.fetchAll(db, sql: "SELECT * FROM clipboard_items ORDER BY sortKey DESC LIMIT ?", arguments: [limit])
+        return try requireDatabase().read { db in
+            if let cachedItems { return cachedItems }
+            // One consistent read snapshot, keyset pagination avoids OFFSET and bounds ciphertext memory.
+            var items: [ClipboardHistoryItem] = []
+            let pageSize = 128
+            var cursor: (Double, String)?
+            while true {
+                let fields = "SELECT id, sortKey, encryptedItem, isFavorite FROM clipboard_items"
+                let order = " ORDER BY sortKey DESC, id DESC LIMIT ?"
+                let rows: [Row]
+                if let cursor {
+                    rows = try Row.fetchAll(db, sql: fields + " WHERE (sortKey, id) < (?, ?)" + order,
+                                            arguments: [cursor.0, cursor.1, pageSize])
+                } else {
+                    rows = try Row.fetchAll(db, sql: fields + order, arguments: [pageSize])
+                }
+                for row in rows {
+                    let encrypted: Data = row["encryptedItem"]
+                    var item = try jsonDecoder.decode(ClipboardHistoryItem.self, from: crypto.open(encrypted))
+                    item.createdAt = Date(timeIntervalSince1970: row["sortKey"])
+                    item.storedTypes = []
+                    item.isFavorite = row["isFavorite"]
+                    items.append(item)
+                }
+                guard rows.count == pageSize, let last = rows.last else { break }
+                if cursor == nil { firstPage?(items) }
+                cursor = (last["sortKey"], last["id"])
             }
-            return try Row.fetchAll(db, sql: "SELECT * FROM clipboard_items ORDER BY sortKey DESC")
+            cachedItems = items
+            return items
         }
-        return try rows.map { row in
-            let encrypted: Data = row["encryptedItem"]
-            var item = try jsonDecoder.decode(ClipboardHistoryItem.self, from: crypto.open(encrypted))
-            item.storedTypes = []
+    }
+
+    private func enforceLimits(_ db: Database, journal: FileMutationJournal, retentionDays: Int, maximum: Int, byteLimit: Int64) throws {
+        if retentionDays > 0, let cutoff = Calendar.current.date(byAdding: .day, value: -retentionDays, to: Date()) {
+            let ids = try String.fetchAll(db, sql: "SELECT id FROM clipboard_items WHERE isFavorite = 0 AND sortKey < ?",
+                                          arguments: [cutoff.timeIntervalSince1970])
+            try deleteItems(db, ids: ids, journal: journal)
+        }
+        let totals = try Row.fetchOne(db, sql: "SELECT COUNT(*) AS n, COALESCE(SUM(byteCount),0) AS bytes FROM clipboard_items WHERE isFavorite = 0")
+        var count: Int = totals?["n"] ?? 0
+        var bytes: Int64 = totals?["bytes"] ?? 0
+        guard count > maximum || bytes > byteLimit else { return }
+        var ids: [String] = []
+        let rows = try Row.fetchCursor(db, sql: "SELECT id, byteCount FROM clipboard_items WHERE isFavorite = 0 ORDER BY sortKey, id")
+        while count > maximum || bytes > byteLimit, let row = try rows.next() {
+            ids.append(row["id"])
+            let size: Int64 = row["byteCount"]
+            bytes -= size
+            count -= 1
+        }
+        try deleteItems(db, ids: ids, journal: journal)
+    }
+
+    func annotate(_ id: UUID, group: String? = nil, text: String? = nil) throws -> [ClipboardHistoryItem] {
+        let crypto = try requireCrypto()
+        try requireDatabase().write { db in
+            guard let row = try Row.fetchOne(db, sql: "SELECT encryptedItem, isFavorite FROM clipboard_items WHERE id = ?", arguments: [id.uuidString]) else { return }
+            var item = try jsonDecoder.decode(ClipboardHistoryItem.self, from: crypto.open(row["encryptedItem"]))
             item.isFavorite = row["isFavorite"]
-            return item
+            if let group { item.group = group; item.isFavorite = true }
+            if let text { item.recognizedText = text }
+            let value = try crypto.seal(jsonEncoder.encode(item))
+            try db.execute(sql: "UPDATE clipboard_items SET encryptedItem = ?, isFavorite = ? WHERE id = ?", arguments: [value, item.isFavorite, id.uuidString])
         }
-    }
-
-    private func prune(retentionDays: Int) throws {
-        guard retentionDays > 0,
-              let cutoff = Calendar.current.date(byAdding: .day, value: -retentionDays, to: Date()) else { return }
-        try performWrite { db, journal in
-            let ids = try String.fetchAll(
-                db,
-                sql: "SELECT id FROM clipboard_items WHERE isFavorite = 0 AND sortKey < ?",
-                arguments: [cutoff.timeIntervalSince1970]
-            )
-            try deleteItems(db, ids: ids, journal: journal)
-        }
-    }
-
-    private func trim(maxHistoryCount: Int) throws {
-        let safeMaximum = max(0, maxHistoryCount)
-        try performWrite { db, journal in
-            let count = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM clipboard_items") ?? 0
-            guard count > safeMaximum else { return }
-            let ids = try String.fetchAll(
-                db,
-                sql: "SELECT id FROM clipboard_items WHERE isFavorite = 0 ORDER BY sortKey ASC LIMIT ?",
-                arguments: [count - safeMaximum]
-            )
-            try deleteItems(db, ids: ids, journal: journal)
-        }
+        try requireDatabase().read { _ in cachedItems = nil }
+        return try fetchItems()
     }
 
     private func insertItem(
@@ -378,6 +447,7 @@ final class ClipboardHistoryStore: @unchecked Sendable {
         var encryptedItem = item
         encryptedItem.metadata = metadata
         encryptedItem.storedTypes = []
+        journal.inserted.append(encryptedItem)
         let payload = try crypto.seal(jsonEncoder.encode(encryptedItem))
         try db.execute(
             sql: "INSERT INTO clipboard_items (id, sortKey, isFavorite, contentHash, encryptedItem, byteCount) VALUES (?, ?, ?, ?, ?, ?)",
@@ -423,6 +493,7 @@ final class ClipboardHistoryStore: @unchecked Sendable {
                 journal.deletedBlobDirectories.insert(blobDirectory.appendingPathComponent(directoryName, isDirectory: true))
             }
             journal.deletedItemIDs.insert(id)
+            if !journal.inserted.isEmpty { journal.inserted.removeAll { $0.id.uuidString == id } }
             try db.execute(sql: "DELETE FROM clipboard_contents WHERE itemId = ?", arguments: [id])
             try db.execute(sql: "DELETE FROM clipboard_items WHERE id = ?", arguments: [id])
         }
@@ -435,98 +506,105 @@ final class ClipboardHistoryStore: @unchecked Sendable {
     private func migrateLegacyJSONIfNeeded() throws {
         guard let legacyHistoryURL, fileManager.fileExists(atPath: legacyHistoryURL.path) else { return }
         let items = try jsonDecoder.decode([ClipboardHistoryItem].self, from: Data(contentsOf: legacyHistoryURL))
+        try importLegacy(items, source: "json")
+        try? fileManager.removeItem(at: legacyHistoryURL)
+    }
+
+    private func importLegacy(_ items: [ClipboardHistoryItem], source: String) throws {
         let crypto = try requireCrypto()
         try performWrite { db, journal in
             for range in ClipboardPrivacyPolicy.batchRanges(itemCount: items.count) {
                 for item in items[range] {
-                    try insertItem(
-                        db,
-                        item,
-                        crypto: crypto,
-                        contentHash: contentHash(for: item.storedTypes, crypto: crypto),
-                        journal: journal
-                    )
+                    try importLegacyItem(item, source: source, crypto: crypto, db: db, journal: journal)
                 }
             }
         }
-        let migratedIDs = Set(try fetchItems().map(\.id))
-        guard items.allSatisfy({ migratedIDs.contains($0.id) }) else { throw ClipboardMigrationError.validationFailed }
-        try fileManager.removeItem(at: legacyHistoryURL)
+    }
+
+    private func importLegacyItem(_ original: ClipboardHistoryItem, source: String,
+                                  crypto: any ClipboardCryptoProviding, db: Database,
+                                  journal: FileMutationJournal) throws {
+        var item = original
+        let hash = contentHash(for: item.storedTypes, crypto: crypto)
+        // A restored legacy file may contain additional rows. Track verified imports individually.
+        let marker = crypto.authenticationHash(Data("\(source):\(item.id.uuidString):\(hash)".utf8))
+        try db.execute(sql: "INSERT OR IGNORE INTO clipboard_imports(token) VALUES (?)", arguments: [marker])
+        guard db.changesCount == 1 else { return }
+        if let existing = try String.fetchOne(db, sql: "SELECT contentHash FROM clipboard_items WHERE id = ?",
+                                               arguments: [item.id.uuidString]) {
+            // Keep edits to a previously imported item. Preserve both on a UUID collision.
+            if existing == hash {
+                guard try loadStoredTypes(db, itemID: item.id, crypto: crypto) == item.storedTypes else {
+                    throw ClipboardMigrationError.validationFailed
+                }
+                return
+            }
+            item.id = UUID()
+        }
+        try insertItem(db, item, crypto: crypto, contentHash: hash, journal: journal)
+        guard let payload = try Data.fetchOne(db, sql: "SELECT encryptedItem FROM clipboard_items WHERE id = ?",
+                                              arguments: [item.id.uuidString]),
+              try jsonDecoder.decode(ClipboardHistoryItem.self, from: crypto.open(payload)).id == item.id,
+              try loadStoredTypes(db, itemID: item.id, crypto: crypto) == item.storedTypes else {
+            throw ClipboardMigrationError.validationFailed
+        }
     }
 
     private func migrateLegacySQLiteIfNeeded() throws {
         guard let legacyDatabaseURL,
               legacyDatabaseURL.standardizedFileURL != databaseURL.standardizedFileURL,
               fileManager.fileExists(atPath: legacyDatabaseURL.path) else { return }
-        let crypto = try requireCrypto()
         var configuration = Configuration()
         configuration.readonly = true
         let legacyQueue = try DatabaseQueue(path: legacyDatabaseURL.path, configuration: configuration)
         let legacyBlobDirectory = rootDirectory.appendingPathComponent("blobs", isDirectory: true)
-        let items: [(ClipboardHistoryItem, [ClipboardStoredType])] = try legacyQueue.read { db in
-            guard try db.tableExists("clipboard_items") else { return [] }
-            return try Row.fetchAll(db, sql: "SELECT * FROM clipboard_items ORDER BY createdAt ASC").map { row in
-                var item = Self.legacyItem(from: row)
-                let contentRows = try Row.fetchAll(
-                    db,
-                    sql: "SELECT pasteboardType, storageMode, inlineData, blobFileName FROM clipboard_contents WHERE itemId = ? ORDER BY sortOrder",
-                    arguments: [item.id.uuidString]
-                )
-                let types = try contentRows.map { contentRow -> ClipboardStoredType in
-                    let type: String = contentRow["pasteboardType"]
-                    let mode: String = contentRow["storageMode"]
-                    if mode == "inline", let data: Data = contentRow["inlineData"] {
-                        return ClipboardStoredType(type: type, data: data)
+        let crypto = try requireCrypto()
+        var hasItems = false
+        try performWrite { destination, journal in
+            // Keep the source snapshot open for the transaction. At most one record's
+            // attachments need to be resident while it is encrypted and verified.
+            try legacyQueue.read { source in
+                guard try source.tableExists("clipboard_items") else { return }
+                let cursor = try Row.fetchCursor(source, sql: "SELECT * FROM clipboard_items ORDER BY createdAt ASC")
+                let formatter = ISO8601DateFormatter.clipboardStore
+                while let row = try cursor.next() {
+                    var item = try Self.legacyItem(from: row, formatter: formatter)
+                    let contentRows = try Row.fetchAll(
+                        source,
+                        sql: "SELECT pasteboardType, storageMode, inlineData, blobFileName FROM clipboard_contents WHERE itemId = ? ORDER BY sortOrder",
+                        arguments: [row["id"] as String]
+                    )
+                    guard !contentRows.isEmpty else { throw ClipboardMigrationError.invalidLegacyContent }
+                    item.storedTypes = try contentRows.map { contentRow in
+                        let type: String = contentRow["pasteboardType"]
+                        let mode: String = contentRow["storageMode"]
+                        if mode == "inline", let data: Data = contentRow["inlineData"] {
+                            return ClipboardStoredType(type: type, data: data)
+                        }
+                        guard mode == "blob", let name: String = contentRow["blobFileName"] else {
+                            throw ClipboardMigrationError.invalidLegacyContent
+                        }
+                        let url = legacyBlobDirectory.appendingPathComponent(name)
+                        return ClipboardStoredType(type: type, data: try Data(contentsOf: url))
                     }
-                    guard let name: String = contentRow["blobFileName"] else { throw ClipboardMigrationError.invalidLegacyContent }
-                    return ClipboardStoredType(type: type, data: try Data(contentsOf: legacyBlobDirectory.appendingPathComponent(name)))
+                    try importLegacyItem(item, source: "sqlite", crypto: crypto, db: destination, journal: journal)
+                    hasItems = true
                 }
-                item.storedTypes = types
-                return (item, types)
             }
         }
-        guard !items.isEmpty else { return }
+        try legacyQueue.close()
+        if hasItems { cleanupLegacySQLite(legacyDatabaseURL) }
+    }
 
+    private func cleanupLegacySQLite(_ legacyDatabaseURL: URL) {
+        let legacyBlobDirectory = rootDirectory.appendingPathComponent("blobs", isDirectory: true)
         do {
-            try performWrite { db, journal in
-                try deleteItems(
-                    db,
-                    ids: String.fetchAll(db, sql: "SELECT id FROM clipboard_items"),
-                    journal: journal
-                )
-                for range in ClipboardPrivacyPolicy.batchRanges(itemCount: items.count) {
-                    for (item, types) in items[range] {
-                        try insertItem(
-                            db,
-                            item,
-                            crypto: crypto,
-                            contentHash: contentHash(for: types, crypto: crypto),
-                            journal: journal
-                        )
-                    }
-                }
-            }
-            let migrated = try fetchItems()
-            guard migrated.count == items.count else { throw ClipboardMigrationError.validationFailed }
-            let migratedByID = Dictionary(uniqueKeysWithValues: migrated.map { ($0.id, $0) })
-            for (item, types) in items {
-                guard migratedByID[item.id]?.isFavorite == item.isFavorite,
-                      contentHash(for: try loadStoredTypes(itemID: item.id), crypto: crypto) == contentHash(for: types, crypto: crypto) else {
-                    throw ClipboardMigrationError.validationFailed
-                }
-            }
+            try fileManager.removeItem(at: legacyDatabaseURL)
         } catch {
-            try? performWrite { db, journal in
-                try deleteItems(
-                    db,
-                    ids: String.fetchAll(db, sql: "SELECT id FROM clipboard_items"),
-                    journal: journal
-                )
-            }
-            throw error
+            AppLogger.shared.error("旧剪贴板库清理失败，将在下次加载时重试。")
+            return
         }
-
-        for suffix in ["", "-wal", "-shm"] {
+        for suffix in ["-wal", "-shm"] {
             try? fileManager.removeItem(at: URL(fileURLWithPath: legacyDatabaseURL.path + suffix))
         }
         try? fileManager.removeItem(at: legacyBlobDirectory)
@@ -547,16 +625,22 @@ final class ClipboardHistoryStore: @unchecked Sendable {
         return databaseQueue
     }
 
-    private func performWrite<T>(
+    private func performWrite(
         databaseQueue: DatabaseQueue? = nil,
-        _ updates: (Database, FileMutationJournal) throws -> T
-    ) throws -> T {
+        _ updates: (Database, FileMutationJournal) throws -> Void
+    ) throws {
         let queue = try databaseQueue ?? requireDatabase()
         let journal = FileMutationJournal()
         do {
-            let result = try queue.write { db in try updates(db, journal) }
+            try queue.writeWithoutTransaction { db in
+                try db.inTransaction {
+                    try updates(db, journal)
+                    return .commit
+                }
+                // Publish the delta only after COMMIT and before another reader enters the queue.
+                applyCommittedChanges(journal)
+            }
             cleanupCommittedFileDeletions(journal)
-            return result
         } catch {
             for directory in journal.createdBlobDirectories {
                 try? fileManager.removeItem(at: directory)
@@ -565,9 +649,33 @@ final class ClipboardHistoryStore: @unchecked Sendable {
         }
     }
 
+    private func applyCommittedChanges(_ journal: FileMutationJournal) {
+        guard cachedItems != nil else { return }
+        if !journal.deletedItemIDs.isEmpty {
+            let removed = Set(journal.deletedItemIDs.compactMap(UUID.init(uuidString:)))
+            cachedItems?.removeAll { removed.contains($0.id) }
+        }
+        if let id = journal.toggledFavorite, let index = cachedItems?.firstIndex(where: { $0.id == id }) {
+            cachedItems?[index].isFavorite.toggle()
+        }
+        if journal.inserted.count > 1 {
+            cachedItems?.append(contentsOf: journal.inserted)
+            cachedItems?.sort { lhs, rhs in
+                lhs.createdAt == rhs.createdAt ? lhs.id.uuidString > rhs.id.uuidString : lhs.createdAt > rhs.createdAt
+            }
+            return
+        }
+        for item in journal.inserted {
+            let index = cachedItems?.firstIndex {
+                $0.createdAt < item.createdAt || ($0.createdAt == item.createdAt && $0.id.uuidString < item.id.uuidString)
+            } ?? cachedItems?.count ?? 0
+            cachedItems?.insert(item, at: index)
+        }
+    }
+
     private func cleanupCommittedFileDeletions(_ journal: FileMutationJournal) {
-        let created = Set(journal.createdBlobDirectories.map(\.standardizedFileURL))
-        for directory in journal.deletedBlobDirectories where !created.contains(directory.standardizedFileURL) {
+        // Each insertion uses a new object UUID. A freshly created item may also be trimmed in this transaction.
+        for directory in journal.deletedBlobDirectories {
             try? fileManager.removeItem(at: directory)
         }
         for id in journal.deletedItemIDs {
@@ -660,11 +768,15 @@ final class ClipboardHistoryStore: @unchecked Sendable {
                 table.foreignKey(["itemId"], references: "clipboard_items", columns: ["id"], onDelete: .cascade)
             }
         }
+        migrator.registerMigration("trackLegacyClipboardImports") { db in
+            try db.execute(sql: "CREATE TABLE clipboard_imports (token TEXT PRIMARY KEY NOT NULL)")
+            try db.execute(sql: "CREATE INDEX clipboard_page ON clipboard_items(sortKey, id)")
+        }
         return migrator
     }()
 
-    private static func legacyItem(from row: Row) -> ClipboardHistoryItem {
-        let id: String = row["id"]
+    private static func legacyItem(from row: Row, formatter: ISO8601DateFormatter) throws -> ClipboardHistoryItem {
+        guard let id = UUID(uuidString: row["id"]) else { throw ClipboardMigrationError.invalidLegacyContent }
         let created: String = row["createdAt"]
         let sourcePaths: String = row["sourcePathsJson"]
         let fileNames: String = row["fileNamesJson"]
@@ -681,8 +793,8 @@ final class ClipboardHistoryStore: @unchecked Sendable {
             contentByteCount: row["byteCount"]
         )
         return ClipboardHistoryItem(
-            id: UUID(uuidString: id) ?? UUID(),
-            createdAt: ISO8601DateFormatter.clipboardStore.date(from: created) ?? Date(),
+            id: id,
+            createdAt: formatter.date(from: created) ?? ISO8601DateFormatter().date(from: created) ?? Date(),
             sourceApplicationName: row["sourceApplicationName"],
             sourceBundleIdentifier: row["sourceBundleIdentifier"],
             plainText: row["plainText"],
@@ -751,9 +863,9 @@ private enum ClipboardMigrationError: LocalizedError {
 }
 
 private extension ISO8601DateFormatter {
-    static let clipboardStore: ISO8601DateFormatter = {
+    static var clipboardStore: ISO8601DateFormatter {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         return formatter
-    }()
+    }
 }

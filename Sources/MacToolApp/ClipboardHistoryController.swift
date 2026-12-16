@@ -1,4 +1,5 @@
 import AppKit
+import UniformTypeIdentifiers
 import ApplicationServices
 import Foundation
 import ImageIO
@@ -45,20 +46,8 @@ struct ClipboardSourceAttributionTracker {
     }
 }
 
+@MainActor
 final class ClipboardHistoryController {
-    private static let knownPasswordManagerBundleIdentifiers: Set<String> = [
-        "com.1password.1password",
-        "com.1password.1password7",
-        "com.agilebits.onepassword7",
-        "com.bitwarden.desktop",
-        "org.keepassxc.keepassxc",
-        "com.dashlane.dashlanephonefinal",
-        "io.enpass.Enpass",
-        "com.lastpass.LastPass",
-        "com.nordsec.nordpass",
-        "com.roboform.mac"
-    ]
-
     private let store: ProfileStore
     private let historyStore: ClipboardHistoryStore
     private let processingQueue = DispatchQueue(label: "com.fusheng.mac-tool.clipboard.processing", qos: .utility)
@@ -67,6 +56,15 @@ final class ClipboardHistoryController {
     private var changeTracker: ClipboardChangeTracker
     private var monitoringGeneration = 0
     private var hasLoadedHistory = false
+    private var historyLimits: (maxCount: Int, days: Int, bytes: Int64)?
+    private var resumeTimer: Timer?
+    var queue: [UUID] = []
+    private var deleted: ClipboardHistoryItem?
+    private var deletionGeneration = 0
+    private var recordingWarning: String?
+    var canUndoDelete: Bool { deleted != nil }
+    var onResume: (() -> Void)?
+
     private(set) var isLoadingHistory = false
     private var historyLoadCompletions: [() -> Void] = []
     private var hotKeyManager: GlobalHotKeyManager?
@@ -79,6 +77,7 @@ final class ClipboardHistoryController {
 
     private(set) var history: [ClipboardHistoryItem] = [] {
         didSet {
+            cachedStorageSize = nil
             windowController?.reload()
             NotificationCenter.default.post(name: .clipboardHistoryDidChange, object: self)
         }
@@ -88,7 +87,8 @@ final class ClipboardHistoryController {
         if !store.clipboard.enabled { return "记录已关闭" }
         if historyStore.initializationError != nil { return "存储不可用" }
         if store.clipboard.recordingPaused { return "已暂停记录" }
-        return "正在记录"
+        if !store.backgroundTasksAllowed { return "等待授权" }
+        return recordingWarning ?? "正在记录"
     }
 
     var configuration: ClipboardConfig {
@@ -105,11 +105,16 @@ final class ClipboardHistoryController {
     init(store: ProfileStore, historyStore: ClipboardHistoryStore? = nil, pasteboard: NSPasteboard = .general) {
         self.pasteboard = pasteboard
         self.store = store
-        let qaCrypto: (any ClipboardCryptoProviding)? = ProcessInfo.processInfo.environment["MAC_TOOL_QA_EPHEMERAL_CRYPTO"] == "1"
-            ? EphemeralClipboardCryptoProvider()
-            : nil
-        self.historyStore = historyStore ?? ClipboardHistoryStore(cryptoProvider: qaCrypto)
+        self.historyStore = historyStore ?? ClipboardHistoryStore(openingQueue: processingQueue)
         self.changeTracker = ClipboardChangeTracker(changeCount: pasteboard.changeCount)
+        if historyStore == nil {
+            processingQueue.async { [weak self] in
+                DispatchQueue.main.async {
+                    guard let self, !self.isLoadingHistory else { return }
+                    NotificationCenter.default.post(name: .clipboardHistoryDidChange, object: self)
+                }
+            }
+        }
     }
 
     func start() {
@@ -132,16 +137,32 @@ final class ClipboardHistoryController {
     private func scheduleClipboardTimer() {
         timer?.invalidate()
         timer = nil
+        resumeTimer?.invalidate()
+        if store.clipboard.recordingPaused, let end = store.clipboard.pauseUntil {
+            let resume = MainRunLoopTimer.make(timeInterval: max(0.05, end.timeIntervalSinceNow), repeats: false) { [weak self] _ in
+                guard let self, self.store.clipboard.pauseUntil == end else { return }
+                do {
+                    try self.store.updateConfig { $0.clipboard.recordingPaused = false; $0.clipboard.pauseUntil = nil }
+                    self.updateConfiguration()
+                    self.onResume?()
+                } catch { MacDialog.message("恢复记录失败", error.localizedDescription) }
+            }
+            resume.fireDate = end
+            resumeTimer = resume
+            RunLoop.main.add(resume, forMode: .common)
+        }
         guard !store.clipboard.recordingPaused else { return }
         let interval = TimeInterval(ClipboardConfig.normalizedPollIntervalMilliseconds(store.clipboard.pollIntervalMilliseconds)) / 1000
-        timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+        let timer = MainRunLoopTimer.make(timeInterval: interval, repeats: true) { [weak self] _ in
             guard let self, self.pasteboard.changeCount != self.changeTracker.lastChangeCount else { return }
             self.pollPasteboard(sourceApp: self.trackedSourceApplication())
         }
-        RunLoop.main.add(timer!, forMode: .common)
+        self.timer = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
 
     func stop() {
+        resumeTimer?.invalidate()
         monitoringGeneration &+= 1
         timer?.invalidate()
         timer = nil
@@ -150,6 +171,7 @@ final class ClipboardHistoryController {
     }
 
     func updateConfiguration() {
+        resumeTimer?.invalidate()
         monitoringGeneration &+= 1
         let generation = monitoringGeneration
         windowController?.reload()
@@ -166,7 +188,10 @@ final class ClipboardHistoryController {
         startSourceApplicationTracking()
         loadHistoryIfNeeded { [weak self] in
             guard let self, self.monitoringGeneration == generation, self.store.backgroundTasksAllowed, self.store.clipboard.enabled else { return }
-            self.reloadHistoryFromStore()
+            let config = self.store.clipboard
+            if self.historyLimits?.maxCount != config.maxHistoryCount || self.historyLimits?.days != config.retentionDays || self.historyLimits?.bytes != config.historyBytes {
+                self.reloadHistoryFromStore()
+            }
             if !wasRecording {
                 self.synchronizePasteboardBaseline()
             }
@@ -238,7 +263,95 @@ final class ClipboardHistoryController {
     }
 
     func delete(_ item: ClipboardHistoryItem) {
-        updateHistoryFromStore { try $0.delete(item.id) }
+        discardUndo()
+        let generation = deletionGeneration
+        processingQueue.async { [weak self] in
+            guard let self else { return }
+            do {
+                var snapshot = item
+                snapshot.storedTypes = (try? self.historyStore.loadStoredTypes(itemID: item.id)) ?? []
+                let newHistory = try self.historyStore.delete(item.id)
+                DispatchQueue.main.async { [snapshot] in
+                    self.history = newHistory
+                    guard self.deletionGeneration == generation, !snapshot.storedTypes.isEmpty else { return }
+                    self.deleted = snapshot
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
+                        if self?.deletionGeneration == generation { self?.discardUndo() }
+                    }
+                }
+            } catch { DispatchQueue.main.async { MacDialog.message("删除失败", error.localizedDescription) } }
+        }
+    }
+
+    private func discardUndo() { deleted = nil; deletionGeneration &+= 1 }
+
+    func undoDelete() {
+        guard var item = deleted else { return }
+        discardUndo()
+        item.createdAt = Date()
+        addRecord(item)
+    }
+
+    func addRecord(_ item: ClipboardHistoryItem) {
+        let config = store.clipboard
+        updateHistoryFromStore { try $0.insert(item, maxHistoryCount: config.maxHistoryCount, retentionDays: config.retentionDays, byteLimit: config.historyBytes) }
+    }
+
+    func annotate(_ item: ClipboardHistoryItem, group: String) {
+        updateHistoryFromStore { try $0.annotate(item.id, group: group) }
+    }
+
+    func recognize(_ item: ClipboardHistoryItem, interactive: Bool = true) {
+        processingQueue.async { [weak self] in
+            guard let self else { return }
+            do {
+                guard let data = ClipboardActions.image(try self.historyStore.loadStoredTypes(itemID: item.id)) else { throw CocoaError(.fileReadCorruptFile) }
+                let text = try ClipboardActions.recognize(data)
+                let loaded = try self.historyStore.annotate(item.id, text: text)
+                DispatchQueue.main.async {
+                    self.history = loaded
+                    if interactive { MacDialog.showReport("图片文字", text.isEmpty ? "未识别到文字" : text) }
+                }
+            } catch { if interactive { DispatchQueue.main.async { MacDialog.message("无法识别文字", error.localizedDescription) } } }
+        }
+    }
+
+    func saveImage(_ item: ClipboardHistoryItem) {
+        guard let i = MacDialog.choose("图片副本", options: ["PNG", "JPEG · 82%", "JPEG · 55%", "WebP · 82%（需要 cwebp）"]) else { return }
+        let panel = NSSavePanel()
+        let ext = ["png","jpg","jpg","webp"][i]
+        panel.allowedContentTypes = [UTType(filenameExtension: ext) ?? .image]
+        panel.nameFieldStringValue = "图片." + ext
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        processingQueue.async { [historyStore] in
+            do {
+                guard let data = ClipboardActions.image(try historyStore.loadStoredTypes(itemID: item.id)) else { throw CocoaError(.fileReadCorruptFile) }
+                try FileTools.convert(data, to: url, quality: i == 2 ? 0.55 : 0.82)
+            } catch { DispatchQueue.main.async { MacDialog.message("无法保存，请使用新文件名", error.localizedDescription) } }
+        }
+    }
+
+    func pasteQueue() {
+        let ids = queue
+        queue.removeAll()
+        guard let app = targetApplication ?? lastExternalApp, !app.isTerminated, AXIsProcessTrusted() else {
+            queue = ids
+            MacDialog.message("无法连续粘贴", "请确认已授权辅助功能，并从目标应用唤出剪贴板。")
+            return
+        }
+        windowController?.window?.orderOut(nil)
+        app.activate(options: [.activateIgnoringOtherApps])
+        func next(_ remaining: ArraySlice<UUID>, _ expected: Int) {
+            guard let id = remaining.first else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                guard let self, app.isActive, self.pasteboard.changeCount == expected,
+                      let item = self.history.first(where: { $0.id == id }),
+                      self.writeToPasteboard(item, mode: .formatted) else { return }
+                self.sendPasteShortcut()
+                next(remaining.dropFirst(), self.pasteboard.changeCount)
+            }
+        }
+        next(ids[...], pasteboard.changeCount)
     }
 
     func toggleFavorite(_ item: ClipboardHistoryItem) {
@@ -246,19 +359,25 @@ final class ClipboardHistoryController {
     }
 
     func clearUnfavorited() {
+        discardUndo()
         updateHistoryFromStore { try $0.clearUnfavorited() }
     }
 
     func clearAll() {
+        discardUndo()
+        queue.removeAll()
         updateHistoryFromStore { try $0.clearAll() }
     }
 
     func clearItems(kind: ClipboardContentKind) {
+        discardUndo()
         updateHistoryFromStore { try $0.clearItems(kind: kind) }
     }
 
-    func countItems(kind: ClipboardContentKind) -> Int {
-        (try? historyStore.countItems(kind: kind)) ?? history.filter { contentKind(for: $0) == kind && !$0.isFavorite }.count
+    var unfavoritedCounts: [ClipboardContentKind: Int] {
+        var result: [ClipboardContentKind: Int] = [:]
+        for item in history where !item.isFavorite { result[contentKind(for: item), default: 0] += 1 }
+        return result
     }
 
     func searchHistory(
@@ -267,25 +386,40 @@ final class ClipboardHistoryController {
         favoritesOnly: Bool = false,
         limit: Int? = nil
     ) -> [ClipboardHistoryItem] {
-        let resolvedLimit = limit ?? store.clipboard.maxHistoryCount
-        do {
-            return try historyStore.search(
-                query,
-                filter: ClipboardHistorySearchFilter(applicationKey: applicationKey, favoritesOnly: favoritesOnly),
-                limit: resolvedLimit
-            )
-        } catch {
-            AppLogger.shared.error("剪贴板搜索失败：\(error.localizedDescription)")
-            return []
-        }
+        ClipboardHistoryStore.matching(history, query: query,
+            filter: ClipboardHistorySearchFilter(applicationKey: applicationKey, favoritesOnly: favoritesOnly),
+            limit: limit ?? history.count)
     }
 
     var encryptionStatus: String { historyStore.encryptionStatus }
-    var storageSize: Int64 { historyStore.storageSize() }
+    private var cachedStorageSize: (time: TimeInterval, bytes: Int64)?
+    private var sizeCallbacks: [@MainActor (Int64) -> Void] = []
+
+    func requestStorageSize(_ completion: @escaping @MainActor (Int64) -> Void) {
+        if let cachedStorageSize, ProcessInfo.processInfo.systemUptime - cachedStorageSize.time < 30 {
+            completion(cachedStorageSize.bytes)
+            return
+        }
+        sizeCallbacks.append(completion)
+        guard sizeCallbacks.count == 1 else { return }
+        DispatchQueue.global(qos: .utility).async { [weak self, historyStore] in
+            let bytes = historyStore.storageSize()
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.cachedStorageSize = (ProcessInfo.processInfo.systemUptime, bytes)
+                let callbacks = self.sizeCallbacks
+                self.sizeCallbacks.removeAll()
+                callbacks.forEach { $0(bytes) }
+            }
+        }
+    }
+
     var dataLocation: String { AppPaths.clipboardDirectory.path }
 
-    func repairStorage(clearHistory: Bool, completion: @escaping (Error?) -> Void) {
+    func repairStorage(clearHistory: Bool, completion: @escaping @MainActor (Error?) -> Void) {
         let maxCount = store.clipboard.maxHistoryCount
+        if clearHistory { discardUndo() }
+        let byteLimit = store.clipboard.historyBytes
         let days = store.clipboard.retentionDays
         processingQueue.async { [weak self] in
             guard let self else { return }
@@ -295,12 +429,13 @@ final class ClipboardHistoryController {
                     return []
                 }
                 try self.historyStore.retryKeyAccess()
-                return try self.historyStore.loadHistory(maxHistoryCount: maxCount, retentionDays: days)
+                return try self.historyStore.loadHistory(maxHistoryCount: maxCount, retentionDays: days, byteLimit: byteLimit)
             }
             DispatchQueue.main.async {
                 switch result {
                 case .success(let items):
                     self.hasLoadedHistory = true
+                    self.historyLimits = (maxCount, days, byteLimit)
                     self.history = items
                     completion(nil)
                 case .failure(let error):
@@ -341,7 +476,7 @@ final class ClipboardHistoryController {
         historyStore.thumbnailURL(for: item)
     }
 
-    func ensureThumbnail(for item: ClipboardHistoryItem, completion: @escaping (UUID, URL?) -> Void) {
+    func ensureThumbnail(for item: ClipboardHistoryItem, completion: @escaping @MainActor (UUID, URL?) -> Void) {
         processingQueue.async { [weak self] in
             guard let self else { return }
             let url: URL?
@@ -385,13 +520,15 @@ final class ClipboardHistoryController {
 
         let maxHistoryCount = store.clipboard.maxHistoryCount
         let retentionDays = store.clipboard.retentionDays
+        let byteLimit = store.clipboard.historyBytes
+        let ocr = store.clipboard.automaticOCR
 
         processingQueue.async { [weak self] in
             guard let self,
                   let item = self.makeHistoryItem(from: capturedItem) else { return }
             let updatedHistory: [ClipboardHistoryItem]
             do {
-                updatedHistory = try self.historyStore.insert(item, maxHistoryCount: maxHistoryCount, retentionDays: retentionDays)
+                updatedHistory = try self.historyStore.insert(item, maxHistoryCount: maxHistoryCount, retentionDays: retentionDays, byteLimit: byteLimit)
             } catch {
                 AppLogger.shared.error("剪贴板历史写入失败：\(error.localizedDescription)")
                 return
@@ -400,6 +537,7 @@ final class ClipboardHistoryController {
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.history = updatedHistory
+                if ocr && self.contentKind(for: item) == .image { self.recognize(item, interactive: false) }
             }
         }
     }
@@ -409,17 +547,9 @@ final class ClipboardHistoryController {
               !bundleIdentifier.isEmpty else {
             return true
         }
-        let excluded = Set(store.clipboard.excludedBundleIdentifiers.map {
-            $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        })
-        if excluded.contains(bundleIdentifier.lowercased()) {
-            return false
-        }
-        if store.clipboard.excludeKnownPasswordManagers,
-           Self.knownPasswordManagerBundleIdentifiers.contains(bundleIdentifier.lowercased()) {
-            return false
-        }
-        return true
+        let config = store.clipboard
+        return !ClipboardPrivacyPolicy.excludes(bundleIdentifier, custom: config.excludedBundleIdentifiers,
+                                                skipPasswordManagers: config.excludeKnownPasswordManagers)
     }
 
     private func capturePasteboardItem(sourceApp: NSRunningApplication?) -> CapturedPasteboardItem? {
@@ -429,17 +559,31 @@ final class ClipboardHistoryController {
             AppLogger.shared.info("已跳过带敏感标记的剪贴板内容。")
             return nil
         }
-        let storedTypes = pasteboardItems.enumerated().flatMap { itemIndex, pasteboardItem in
-            pasteboardItem.types.compactMap { type -> ClipboardStoredType? in
-                guard let data = pasteboardItem.data(forType: type), data.count <= 2_000_000 else { return nil }
-                return ClipboardStoredType(type: type.rawValue, data: data, itemIndex: itemIndex)
+        let config = store.clipboard.normalized()
+        var remaining = config.recordMB * 1_048_576
+        var storedTypes: [ClipboardStoredType] = []
+        var skipped = false
+        var strings: [String] = []
+        for (index, object) in pasteboardItems.enumerated() {
+            let before = storedTypes.count
+            let types = object.types.sorted { lhs, rhs in
+                let priority = [NSPasteboard.PasteboardType.string, .png, .fileURL]
+                return (priority.firstIndex(of: lhs) ?? 3) < (priority.firstIndex(of: rhs) ?? 3)
             }
+            for type in types {
+                guard let data = object.data(forType: type) else { continue }
+                let image = UTType(type.rawValue)?.conforms(to: .image) == true
+                guard data.count <= remaining, !image || data.count <= config.imageMB * 1_048_576 else { skipped = true; continue }
+                storedTypes.append(ClipboardStoredType(type: type.rawValue, data: data, itemIndex: index))
+                remaining -= data.count
+                if type == .string, let text = object.string(forType: type), !text.isEmpty { strings.append(text) }
+            }
+            if before == storedTypes.count { storedTypes.removeAll(); skipped = true; break }
         }
+        recordingWarning = skipped ? (storedTypes.isEmpty ? "上条超限或不可读，未保存" : "上条超限，仅保存部分格式") : nil
+        if skipped { NotificationCenter.default.post(name: .clipboardHistoryDidChange, object: self) }
         guard !storedTypes.isEmpty else { return nil }
-
-        let plainText = pasteboardItems.compactMap { $0.string(forType: .string) }
-            .filter { !$0.isEmpty }
-            .joined(separator: "\n")
+        let plainText = strings.joined(separator: "\n")
         return CapturedPasteboardItem(
             sourceApplicationName: sourceApp?.localizedName ?? "未知应用",
             sourceBundleIdentifier: sourceApp?.bundleIdentifier ?? "",
@@ -448,7 +592,7 @@ final class ClipboardHistoryController {
         )
     }
 
-    static func containsSensitiveMarker(_ rawTypes: [String]) -> Bool {
+    nonisolated static func containsSensitiveMarker(_ rawTypes: [String]) -> Bool {
         ClipboardPrivacyPolicy.containsSensitiveMarker(rawTypes)
     }
 
@@ -460,7 +604,8 @@ final class ClipboardHistoryController {
             object: nil,
             queue: .main
         ) { [weak self] notification in
-            self?.sourceApplicationDidActivate(notification)
+            let pid = (notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier
+            MainActor.assumeIsolated { self?.sourceApplicationDidActivate(pid) }
         }
     }
 
@@ -471,10 +616,8 @@ final class ClipboardHistoryController {
         sourceAttributionTracker.reset(to: nil)
     }
 
-    private func sourceApplicationDidActivate(_ notification: Notification) {
-        let activatedApplication = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-            ?? NSWorkspace.shared.frontmostApplication
-        let previousPID = sourceAttributionTracker.activate(activatedApplication?.processIdentifier)
+    private func sourceApplicationDidActivate(_ pid: pid_t?) {
+        let previousPID = sourceAttributionTracker.activate(pid ?? NSWorkspace.shared.frontmostApplication?.processIdentifier)
         let previousApplication = previousPID.flatMap(NSRunningApplication.init(processIdentifier:))
         if let previousApplication, previousApplication.processIdentifier != ProcessInfo.processInfo.processIdentifier {
             lastExternalApp = previousApplication
@@ -486,7 +629,7 @@ final class ClipboardHistoryController {
         sourceAttributionTracker.activeProcessIdentifier.flatMap(NSRunningApplication.init(processIdentifier:))
     }
 
-    private func makeHistoryItem(from capturedItem: CapturedPasteboardItem) -> ClipboardHistoryItem? {
+    nonisolated private func makeHistoryItem(from capturedItem: CapturedPasteboardItem) -> ClipboardHistoryItem? {
         let metadata = makeMetadata(plainText: capturedItem.plainText, storedTypes: capturedItem.storedTypes)
         let preview = previewText(
             plainText: capturedItem.plainText,
@@ -518,7 +661,7 @@ final class ClipboardHistoryController {
         }
     }
 
-    private func previewText(plainText: String, types: [String], metadata: ClipboardContentMetadata) -> String {
+    nonisolated private func previewText(plainText: String, types: [String], metadata: ClipboardContentMetadata) -> String {
         let trimmed = plainText.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty {
             return String(trimmed.prefix(220))
@@ -535,7 +678,7 @@ final class ClipboardHistoryController {
         return ""
     }
 
-    private func makeMetadata(
+    nonisolated private func makeMetadata(
         plainText: String,
         storedTypes: [ClipboardStoredType]
     ) -> ClipboardContentMetadata {
@@ -585,7 +728,7 @@ final class ClipboardHistoryController {
         )
     }
 
-    private func metadataDetail(
+    nonisolated private func metadataDetail(
         contentType: String,
         fileNames: [String],
         sourcePaths: [String],
@@ -608,7 +751,7 @@ final class ClipboardHistoryController {
         return parts.joined(separator: " · ")
     }
 
-    private func friendlyPasteboardType(_ type: String) -> String {
+    nonisolated private func friendlyPasteboardType(_ type: String) -> String {
         switch type {
         case NSPasteboard.PasteboardType.string.rawValue:
             return "纯文本"
@@ -627,7 +770,7 @@ final class ClipboardHistoryController {
         }
     }
 
-    private func extractFileURLs(from storedTypes: [ClipboardStoredType], plainText: String) -> [URL] {
+    nonisolated private func extractFileURLs(from storedTypes: [ClipboardStoredType], plainText: String) -> [URL] {
         var urls: [URL] = []
         let candidateTypes = storedTypes.filter { storedType in
             let rawValue = storedType.type.lowercased()
@@ -660,7 +803,7 @@ final class ClipboardHistoryController {
         }
     }
 
-    private func fileURL(from string: String) -> URL? {
+    nonisolated private func fileURL(from string: String) -> URL? {
         let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
         if let url = URL(string: trimmed), url.isFileURL {
             return url
@@ -671,7 +814,7 @@ final class ClipboardHistoryController {
         return nil
     }
 
-    private func fileURLs(from data: Data) -> [URL]? {
+    nonisolated private func fileURLs(from data: Data) -> [URL]? {
         if let propertyList = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
            let paths = propertyList as? [String] {
             return paths.map { URL(fileURLWithPath: $0) }
@@ -679,7 +822,7 @@ final class ClipboardHistoryController {
         return nil
     }
 
-    private func imagePixelSize(from storedTypes: [ClipboardStoredType]) -> (width: Int, height: Int)? {
+    nonisolated private func imagePixelSize(from storedTypes: [ClipboardStoredType]) -> (width: Int, height: Int)? {
         for storedType in storedTypes where storedType.type.lowercased().contains("image")
             || storedType.type == NSPasteboard.PasteboardType.png.rawValue
             || storedType.type == NSPasteboard.PasteboardType.tiff.rawValue
@@ -736,14 +879,22 @@ final class ClipboardHistoryController {
         windowController?.reload()
         let retentionDays = store.clipboard.retentionDays
         let maxHistoryCount = store.clipboard.maxHistoryCount
+        let byteLimit = store.clipboard.historyBytes
+        historyLimits = (maxHistoryCount, retentionDays, byteLimit)
         processingQueue.async { [weak self] in
             guard let self else { return }
             let loaded: [ClipboardHistoryItem]
             do {
-                loaded = try self.historyStore.loadHistory(maxHistoryCount: maxHistoryCount, retentionDays: retentionDays)
+                loaded = try self.historyStore.loadHistory(maxHistoryCount: maxHistoryCount, retentionDays: retentionDays, byteLimit: byteLimit) { [weak self] page in
+                    DispatchQueue.main.async {
+                        guard let self, self.isLoadingHistory else { return }
+                        self.history = page
+                    }
+                }
             } catch {
                 AppLogger.shared.error("剪贴板历史加载失败：\(error.localizedDescription)")
-                loaded = []
+                // A broken legacy file must not hide the existing encrypted database.
+                loaded = (try? self.historyStore.fetchItems()) ?? []
             }
 
             DispatchQueue.main.async { [weak self] in
@@ -758,7 +909,7 @@ final class ClipboardHistoryController {
         }
     }
 
-    private func updateHistoryFromStore(_ operation: @escaping (ClipboardHistoryStore) throws -> [ClipboardHistoryItem]) {
+    private func updateHistoryFromStore(_ operation: @escaping @Sendable (ClipboardHistoryStore) throws -> [ClipboardHistoryItem]) {
         processingQueue.async { [weak self] in
             guard let self else { return }
             let updatedHistory: [ClipboardHistoryItem]
@@ -777,11 +928,13 @@ final class ClipboardHistoryController {
     private func reloadHistoryFromStore() {
         let maxHistoryCount = store.clipboard.maxHistoryCount
         let retentionDays = store.clipboard.retentionDays
+        let byteLimit = store.clipboard.historyBytes
+        historyLimits = (maxHistoryCount, retentionDays, byteLimit)
         processingQueue.async { [weak self] in
             guard let self else { return }
             let loaded: [ClipboardHistoryItem]
             do {
-                loaded = try self.historyStore.loadHistory(maxHistoryCount: maxHistoryCount, retentionDays: retentionDays)
+                loaded = try self.historyStore.loadHistory(maxHistoryCount: maxHistoryCount, retentionDays: retentionDays, byteLimit: byteLimit)
             } catch {
                 AppLogger.shared.error("剪贴板历史刷新失败：\(error.localizedDescription)")
                 return

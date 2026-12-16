@@ -78,6 +78,8 @@ public enum ArchiveFormatDetector {
 
     public static func detect(fileName: String) -> ArchiveFormat? {
         let name = fileName.lowercased()
+        if name.hasSuffix(".7z.001") { return .sevenZip }
+        if name.hasSuffix(".zip.001") { return .zip }
         if name.hasSuffix(".tar.gz") || name.hasSuffix(".tgz") { return .tarGzip }
         if name.hasSuffix(".tar.bz2") || name.hasSuffix(".tbz2") || name.hasSuffix(".tbz") { return .tarBzip2 }
         if name.hasSuffix(".tar.xz") || name.hasSuffix(".txz") { return .tarXz }

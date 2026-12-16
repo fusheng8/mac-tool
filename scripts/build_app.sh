@@ -3,6 +3,9 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_DIR="$ROOT_DIR/.build/Mac助手.app"
+if [[ "${MAC_TOOL_QA_BUILD:-0}" == "1" ]]; then
+    APP_DIR="$ROOT_DIR/.build/QA/Mac助手.app"
+fi
 CONTENTS_DIR="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
@@ -14,6 +17,9 @@ EXTENSION_CONTENTS_DIR="$EXTENSION_DIR/Contents"
 EXTENSION_MACOS_DIR="$EXTENSION_CONTENTS_DIR/MacOS"
 ALLOW_ADHOC="${ALLOW_ADHOC:-0}"
 SWIFT_PACKAGE_ARGS=()
+if [[ -n "${MAC_TOOL_BUILD_DIR:-}" ]]; then
+    SWIFT_PACKAGE_ARGS+=(--scratch-path "$MAC_TOOL_BUILD_DIR" --disable-automatic-resolution)
+fi
 # Swift Build in CLT 27 drops SDKROOT at link time. That can stamp the
 # deployment target (13.0) as the SDK and opt the app out of modern AppKit.
 export SDKROOT="${SDKROOT:-$(xcrun --sdk macosx --show-sdk-path)}"
@@ -54,15 +60,27 @@ swift build "${SWIFT_PACKAGE_ARGS[@]}" -c release --arch arm64 --product mac-too
 swift build "${SWIFT_PACKAGE_ARGS[@]}" -c release --arch arm64 --product mac-tool-finder-sync -Xswiftc -gnone -Xswiftc -warnings-as-errors
 BIN_DIR="$(swift build "${SWIFT_PACKAGE_ARGS[@]}" -c release --arch arm64 --show-bin-path)"
 
-SPARKLE_FRAMEWORK_SOURCE="$ROOT_DIR/.build/artifacts/sparkle/Sparkle/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework"
+BUILD_DIR="${MAC_TOOL_BUILD_DIR:-$ROOT_DIR/.build}"
+SPARKLE_FRAMEWORK_SOURCE="$BUILD_DIR/artifacts/sparkle/Sparkle/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework"
 if [[ ! -d "$SPARKLE_FRAMEWORK_SOURCE" ]]; then
-    SPARKLE_FRAMEWORK_SOURCE="$(find "$ROOT_DIR/.build/artifacts" -path "*/Sparkle.xcframework/*/Sparkle.framework" -type d -print -quit 2>/dev/null || true)"
+    SPARKLE_FRAMEWORK_SOURCE="$(find "$BUILD_DIR/artifacts" -path "*/Sparkle.xcframework/*/Sparkle.framework" -type d -print -quit 2>/dev/null || true)"
 fi
 if [[ -z "$SPARKLE_FRAMEWORK_SOURCE" ]]; then
     echo "未找到 Sparkle.framework，请先确认 SwiftPM 已解析 Sparkle 依赖。" >&2
     exit 1
 fi
 MAC_TOOL_RESOURCE_BUNDLE="$(find "$BIN_DIR" -maxdepth 1 -name "mac-tool_MacToolApp.bundle" -type d -print -quit 2>/dev/null || true)"
+
+for resource in catalog.txt BIP39.txt Emoji.json Entities.json FontNames.json Fonts.json Mime.json Reference.json Vendors.json Notices.txt; do
+    if [[ -z "$MAC_TOOL_RESOURCE_BUNDLE" || ! -s "$MAC_TOOL_RESOURCE_BUNDLE/DeveloperTools/$resource" ]]; then
+        echo "缺少开发者工具资源 $resource" >&2
+        exit 1
+    fi
+done
+if [[ ! -s "$BIN_DIR/PhoneNumberKit_PhoneNumberKit.bundle/PhoneNumberMetadata.json" ]]; then
+    echo "缺少电话号码元数据" >&2
+    exit 1
+fi
 
 rm -rf "$APP_DIR"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR" "$FRAMEWORKS_DIR" "$HELPERS_DIR" "$EXTENSION_MACOS_DIR"
@@ -91,7 +109,9 @@ cp "$ROOT_DIR/Resources/StatusIconRingTemplate.png" "$RESOURCES_DIR/StatusIconRi
 cp "$ROOT_DIR/Resources/StatusIconRingGray.png" "$RESOURCES_DIR/StatusIconRingGray.png"
 cp "$ROOT_DIR/Vendor/7zip/7zz" "$HELPERS_DIR/7zz"
 chmod 755 "$HELPERS_DIR/7zz"
+cp "$BIN_DIR/PhoneNumberKit_PhoneNumberKit.bundle/PhoneNumberMetadata.json" "$RESOURCES_DIR/"
 mkdir -p "$RESOURCES_DIR/ThirdPartyLicenses"
+cp "$ROOT_DIR/Licenses/"*.txt "$RESOURCES_DIR/ThirdPartyLicenses/"
 cp "$ROOT_DIR/Vendor/7zip/LICENSE.txt" "$RESOURCES_DIR/ThirdPartyLicenses/7-Zip.txt"
 
 cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
@@ -123,6 +143,10 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
     <string>1</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
+    <key>NSCameraUsageDescription</key>
+    <string>仅在开发者工具中选择摄像录制并授权后，使用摄像头拍摄本地照片或视频。</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>仅在开发者工具的摄像录制中为视频录音。</string>
     <key>LSUIElement</key>
     <true/>
     <key>LSMultipleInstancesProhibited</key>
@@ -172,6 +196,7 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
                 <string>xz</string>
                 <string>txz</string>
                 <string>7z</string>
+                <string>001</string>
                 <string>rar</string>
             </array>
             <key>LSItemContentTypes</key>
@@ -262,7 +287,7 @@ PLIST
 codesign --force --deep --options runtime "${CODESIGN_TIMESTAMP_ARGS[@]}" --sign "$CODESIGN_IDENTITY" "$FRAMEWORKS_DIR/Sparkle.framework"
 codesign --force --options runtime "${CODESIGN_TIMESTAMP_ARGS[@]}" --sign "$CODESIGN_IDENTITY" "$HELPERS_DIR/7zz"
 codesign --force --options runtime "${CODESIGN_TIMESTAMP_ARGS[@]}" --sign "$CODESIGN_IDENTITY" --entitlements "$ROOT_DIR/scripts/finder_sync_extension.entitlements" "$EXTENSION_DIR"
-codesign --force --options runtime "${CODESIGN_TIMESTAMP_ARGS[@]}" --sign "$CODESIGN_IDENTITY" "$APP_DIR"
+codesign --force --options runtime "${CODESIGN_TIMESTAMP_ARGS[@]}" --sign "$CODESIGN_IDENTITY" --entitlements "$ROOT_DIR/scripts/app.entitlements" "$APP_DIR"
 
 if [[ "$(lipo -archs "$MACOS_DIR/mac-tool")" != "arm64" || "$(lipo -archs "$EXTENSION_MACOS_DIR/mac-tool-finder-sync")" != "arm64" || "$(lipo -archs "$HELPERS_DIR/7zz")" != "arm64" ]]; then
     echo "构建失败：主程序、Finder 扩展或内置 7zz 不是纯 arm64。" >&2

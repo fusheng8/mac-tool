@@ -204,11 +204,11 @@ struct PortProcessIdentity: Hashable {
     let executablePath: String
 }
 
-protocol PortProcessInspecting {
+protocol PortProcessInspecting: Sendable {
     func identity(pid: Int32) -> PortProcessIdentity?
 }
 
-protocol PortSignalSending {
+protocol PortSignalSending: Sendable {
     func send(_ signal: Int32, to pid: Int32) throws
 }
 
@@ -243,123 +243,24 @@ struct PortCommandOutput {
     let stderr: Data
 }
 
-protocol PortCommandRunning {
+protocol PortCommandRunning: Sendable {
     func run(executableURL: URL, arguments: [String], timeout: TimeInterval, outputLimit: Int) throws -> PortCommandOutput
 }
 
-final class PortCommandRunner: PortCommandRunning {
-    private final class Accumulator: @unchecked Sendable {
-        private let lock = NSLock()
-        private let limit: Int
-        private var data = Data()
-        private var exceeded = false
-
-        init(limit: Int) {
-            self.limit = limit
-        }
-
-        func append(_ chunk: Data) {
-            lock.lock()
-            defer { lock.unlock() }
-            guard data.count < limit else {
-                exceeded = exceeded || !chunk.isEmpty
-                return
-            }
-            let remaining = limit - data.count
-            data.append(chunk.prefix(remaining))
-            exceeded = exceeded || chunk.count > remaining
-        }
-
-        func snapshot() -> (data: Data, exceeded: Bool) {
-            lock.lock()
-            defer { lock.unlock() }
-            return (data, exceeded)
-        }
-    }
-
-    func run(
-        executableURL: URL,
-        arguments: [String],
-        timeout: TimeInterval = 15,
-        outputLimit: Int = 16 * 1_024 * 1_024
-    ) throws -> PortCommandOutput {
-        let process = Process()
-        process.executableURL = executableURL
-        process.arguments = arguments
-
-        let stdoutPipe = Pipe()
-        let stderrPipe = Pipe()
-        process.standardOutput = stdoutPipe
-        process.standardError = stderrPipe
-
+struct PortCommandRunner: PortCommandRunning {
+    func run(executableURL: URL, arguments: [String], timeout: TimeInterval = 15,
+             outputLimit: Int = 16 * 1_024 * 1_024) throws -> PortCommandOutput {
         do {
-            try launchProcessSafely(process, executableURL: executableURL)
+            let result = try BoundedCommandRunner().run(executableURL: executableURL, arguments: arguments,
+                                                        timeout: timeout, outputLimit: outputLimit)
+            return PortCommandOutput(exitCode: result.status, stdout: result.stdout, stderr: result.stderr)
         } catch {
-            throw PortManagerError.commandFailed("无法运行 \(executableURL.lastPathComponent)：\(error.localizedDescription)")
+            throw PortManagerError.commandFailed("\(executableURL.lastPathComponent)：\(error.localizedDescription)")
         }
-
-        let stdout = Accumulator(limit: outputLimit)
-        let stderr = Accumulator(limit: outputLimit)
-        let readers = DispatchGroup()
-        drain(stdoutPipe.fileHandleForReading, into: stdout, group: readers)
-        drain(stderrPipe.fileHandleForReading, into: stderr, group: readers)
-
-        let deadline = Date().addingTimeInterval(timeout)
-        while process.isRunning && Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.03)
-        }
-        if process.isRunning {
-            process.terminate()
-            let terminateDeadline = Date().addingTimeInterval(0.3)
-            while process.isRunning && Date() < terminateDeadline {
-                Thread.sleep(forTimeInterval: 0.02)
-            }
-            if process.isRunning {
-                Darwin.kill(process.processIdentifier, SIGKILL)
-            }
-            process.waitUntilExit()
-            guard waitForReaders(readers, stdoutPipe: stdoutPipe, stderrPipe: stderrPipe) else {
-                throw PortManagerError.commandFailed("外部命令已终止，但输出管道未关闭：\(executableURL.lastPathComponent)")
-            }
-            throw PortManagerError.commandFailed("外部命令超时，已终止：\(executableURL.lastPathComponent)")
-        }
-
-        guard waitForReaders(readers, stdoutPipe: stdoutPipe, stderrPipe: stderrPipe) else {
-            throw PortManagerError.commandFailed("外部命令输出管道超时未关闭：\(executableURL.lastPathComponent)")
-        }
-        let capturedStdout = stdout.snapshot()
-        let capturedStderr = stderr.snapshot()
-        if capturedStdout.exceeded || capturedStderr.exceeded {
-            throw PortManagerError.commandFailed("外部命令输出超过安全限制：\(executableURL.lastPathComponent)")
-        }
-        return PortCommandOutput(
-            exitCode: process.terminationStatus,
-            stdout: capturedStdout.data,
-            stderr: capturedStderr.data
-        )
-    }
-
-    private func drain(_ handle: FileHandle, into accumulator: Accumulator, group: DispatchGroup) {
-        group.enter()
-        DispatchQueue.global(qos: .utility).async {
-            defer { group.leave() }
-            while true {
-                let chunk = handle.availableData
-                guard !chunk.isEmpty else { return }
-                accumulator.append(chunk)
-            }
-        }
-    }
-
-    private func waitForReaders(_ readers: DispatchGroup, stdoutPipe: Pipe, stderrPipe: Pipe) -> Bool {
-        guard readers.wait(timeout: .now() + 2) == .timedOut else { return true }
-        stdoutPipe.fileHandleForReading.closeFile()
-        stderrPipe.fileHandleForReading.closeFile()
-        return false
     }
 }
 
-final class PortManager {
+final class PortManager: Sendable {
     private let commandRunner: any PortCommandRunning
     private let processInspector: any PortProcessInspecting
     private let signalSender: any PortSignalSending
@@ -395,10 +296,27 @@ final class PortManager {
         return nil
     }
 
+    struct Scan {
+        let usages: [PortUsage]
+        let udpError: String?
+    }
+
     func listListeningPorts() throws -> [PortUsage] {
+        let scan = try scanListeningPorts()
+        if let error = scan.udpError { throw PortManagerError.commandFailed(error) }
+        return scan.usages
+    }
+
+    func scanListeningPorts() throws -> Scan {
         let tcpOutput = try runLsof(arguments: ["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcLnP"])
-        let udpOutput = (try? runLsof(arguments: ["-nP", "-iUDP", "-F", "pcLnP"])) ?? ""
-        return parseLsofOutput(tcpOutput + "\n" + udpOutput)
+        var udpOutput = ""
+        var udpError: String?
+        do {
+            udpOutput = try runLsof(arguments: ["-nP", "-iUDP", "-F", "pcLnP"])
+        } catch {
+            udpError = "UDP 查询失败：\(error.localizedDescription)"
+        }
+        let usages = parseLsofOutput(tcpOutput + "\n" + udpOutput)
             .sorted {
                 if $0.port != $1.port {
                     return $0.port < $1.port
@@ -411,6 +329,7 @@ final class PortManager {
                 }
                 return $0.pid < $1.pid
             }
+        return Scan(usages: usages, udpError: udpError)
     }
 
     func stop(_ usage: PortUsage, method: PortStopMethod) throws {
@@ -641,7 +560,7 @@ final class PortManager {
         guard result > 0 else {
             return ""
         }
-        return String(cString: buffer)
+        return String(decoding: buffer.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self)
     }
 
     static func taskInfo(pid: Int32) -> TaskProcessInfo? {

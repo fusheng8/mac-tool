@@ -13,6 +13,58 @@ final class ArchiveActionExecutorTests: XCTestCase {
         try super.tearDownWithError()
     }
 
+    func testFinderStatusAndCreationActions() throws {
+        let id = SystemCapabilities.finderExtensionBundleIdentifier
+        XCTAssertNil(SystemCapabilities.parseFinderStatus("    " + id))
+        XCTAssertNil(SystemCapabilities.parseFinderStatus("+ another.extension"))
+        XCTAssertEqual(SystemCapabilities.parseFinderStatus("- " + id), false)
+        XCTAssertEqual(SystemCapabilities.parseFinderStatus("- " + id + "\n+ " + id), true)
+        let root = try makeTemporaryDirectory()
+        let executor = ContextMenuActionExecutor()
+        for action: ContextMenuItemID in [.createFolder, .newTextFile, .newMarkdownFile, .newJSONFile,
+                                          .newHTMLFile, .newWordFile, .newExcelFile, .newPowerPointFile] {
+            try executor.perform(itemID: action, urls: [root])
+        }
+        let original = root.appendingPathComponent("新建文本文档.txt")
+        try Data("preserve".utf8).write(to: original)
+        try executor.perform(itemID: .newTextFile, urls: [original])
+        XCTAssertEqual(try Data(contentsOf: original), Data("preserve".utf8))
+        let files = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+        XCTAssertEqual(files.count, 9)
+        for url in files where ["docx", "xlsx", "pptx"].contains(url.pathExtension) {
+            let zip = url.appendingPathExtension("zip")
+            try FileManager.default.copyItem(at: url, to: zip)
+            XCTAssertFalse(try ArchiveEngine().list(zip, password: nil).isEmpty)
+        }
+        XCTAssertThrowsError(try executor.perform(itemID: .archive, urls: [root]))
+    }
+
+    func testSplitVolumeRoundTripAndDirectoryExport() throws {
+        let root = try makeTemporaryDirectory()
+        let folder = root.appendingPathComponent("demo", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder.appendingPathComponent("empty"), withIntermediateDirectories: true)
+        try Data(repeating: 65, count: 1_300_000).write(to: folder.appendingPathComponent("a.txt"))
+        try Data("two".utf8).write(to: folder.appendingPathComponent("b.txt"))
+        for format in [ArchiveFormat.sevenZip, .zip] {
+            let name = "split." + format.archiveExtension
+            try ArchiveActionExecutor().compress(urls: [folder], options: ArchiveCompressionOptions(
+                archiveName: name, format: format, stripMacMetadata: true, compressionLevel: 0, password: nil,
+                wrapInFolder: false, volumeMB: 1, verifyAfterCreation: true))
+            let service = try ArchiveBrowserService(archiveURL: root.appendingPathComponent(name + ".001"))
+            try service.verify(password: nil)
+            let entries = try service.listEntries().entries
+            let chosen = ArchiveBrowserEntry.selection(entries, under: ["demo"])
+            XCTAssertGreaterThanOrEqual(chosen.count, 4)
+            let dest = root.appendingPathComponent("result-" + name)
+            try service.export(entries: chosen, path: "demo", to: dest, password: nil)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: dest.appendingPathComponent("empty").path))
+            XCTAssertEqual(try Data(contentsOf: dest.appendingPathComponent("a.txt")).count, 1_300_000)
+            XCTAssertEqual(try Data(contentsOf: dest.appendingPathComponent("b.txt")), Data("two".utf8))
+            XCTAssertThrowsError(try service.extract(entries: chosen, to: root, password: nil, conflict: .stop))
+            try service.extract(entries: chosen, to: root, password: nil, conflict: .skip)
+        }
+    }
+
     func testDefaultZipCompressionCreatesUnencryptedEntries() throws {
         let root = try makeTemporaryDirectory()
         let source = root.appendingPathComponent("sample.txt")
@@ -308,20 +360,19 @@ final class ArchiveActionExecutorTests: XCTestCase {
     }
 
     func testCommandRunnerReportsPercentProgress() throws {
-        var values: [Double] = []
-        let lock = NSLock()
+        final class Progress: @unchecked Sendable {
+            let lock = NSLock()
+            var values: [Double] = []
+        }
+        let progress = Progress()
         _ = try ArchiveCommandRunner().run(
             executableURL: URL(fileURLWithPath: "/usr/bin/printf"),
             arguments: ["10%% 42%% 100%%"],
             progressHandler: { value in
-                lock.lock()
-                values.append(value)
-                lock.unlock()
+                progress.lock.withLock { progress.values.append(value) }
             }
         )
-        lock.lock()
-        let captured = values
-        lock.unlock()
+        let captured = progress.lock.withLock { progress.values }
         XCTAssertEqual(captured.last, 1)
         XCTAssertTrue(captured.contains(0.42))
     }

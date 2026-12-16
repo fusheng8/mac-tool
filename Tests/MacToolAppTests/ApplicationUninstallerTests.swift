@@ -102,6 +102,50 @@ final class ApplicationUninstallerTests: XCTestCase {
         XCTAssertFalse(reviewPaths.contains(sibling.path))
     }
 
+    func testRemovalScopesAndRestoreNeverOverwrite() throws {
+        let f = try makeFixture()
+        let url = f.applications.appendingPathComponent("Demo.app")
+        try makeApp(at: url, bundleID: "com.example.demo", displayName: "Demo")
+        let cache = f.home.appendingPathComponent("Library/Caches/com.example.demo")
+        let prefs = f.home.appendingPathComponent("Library/Preferences/com.example.demo.plist")
+        try createFileOrDirectory(cache)
+        try createFileOrDirectory(prefs)
+        let app = try XCTUnwrap(f.uninstaller.scanApplications().first { $0.bundleID == "com.example.demo" })
+        let plan = f.uninstaller.makePlan(for: app)
+        let item = try XCTUnwrap(plan.items.first { $0.url?.path == cache.path })
+        XCTAssertFalse(plan.selecting(.app).items.contains { $0.id == item.id })
+        XCTAssertTrue(plan.selecting(.caches).items.contains { $0.id == item.id })
+        XCTAssertFalse(plan.selecting(.full, excluding: [item.id]).items.contains { $0.id == item.id })
+        XCTAssertTrue(try f.uninstaller.execute(plan: plan.selecting(.caches)).succeeded)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: prefs.path))
+        let entry = try XCTUnwrap(f.uninstaller.uninstallHistory().first { $0.status == "trashed" && $0.path == url.path })
+        try createFileOrDirectory(url)
+        XCTAssertThrowsError(try f.uninstaller.restore(entry))
+        try FileManager.default.removeItem(at: url)
+        try f.uninstaller.restore(entry)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+        XCTAssertThrowsError(try f.uninstaller.restore(entry))
+    }
+
+    func testSecondCopyAndEmbeddedOwnersProtectRemnants() throws {
+        let f = try makeFixture()
+        let url = f.applications.appendingPathComponent("Demo.app")
+        for path in [url, f.homeApplications.appendingPathComponent("Other.app")] {
+            try makeApp(at: path, bundleID: "com.example.demo", displayName: "Demo")
+        }
+        try makeApp(at: url.appendingPathComponent("Contents/Helpers/Service.app"), bundleID: "com.example.service", displayName: "Service")
+        for id in ["com.example.demo", "com.example.service", "com.other.absent", "com.apple.test"] {
+            try createFileOrDirectory(f.home.appendingPathComponent("Library/Caches/" + id))
+        }
+        let apps = f.uninstaller.scanApplications()
+        let app = try XCTUnwrap(apps.first { $0.bundleID == "com.example.demo" })
+        let plan = f.uninstaller.makePlan(for: app)
+        XCTAssertTrue(plan.keepsSharedData)
+        XCTAssertFalse(plan.selecting(.full, zap: true).zap)
+        XCTAssertEqual(f.uninstaller.embeddedIDs(url), ["com.example.service"])
+        XCTAssertEqual(f.uninstaller.orphanCandidates(installed: apps).map(\.lastPathComponent), ["com.other.absent"])
+    }
+
     func testExecuteMovesOnlyTrashItemsAndLeavesReviewOnlySystemFiles() throws {
         let fixture = try makeFixture()
         let appURL = fixture.applications.appendingPathComponent("TestApp.app")
@@ -217,7 +261,7 @@ final class ApplicationUninstallerTests: XCTestCase {
                 if arguments == ["list", "--cask"] {
                     return CommandOutput(exitCode: 0, stdout: "cool-app\n", stderr: "")
                 }
-                if arguments == ["uninstall", "--cask", "--zap", "cool-app"] {
+                if arguments == ["uninstall", "--cask", "cool-app"] {
                     return CommandOutput(exitCode: 1, stdout: "", stderr: "failed")
                 }
             }
@@ -342,7 +386,7 @@ final class ApplicationUninstallerTests: XCTestCase {
         var uninstallEnvironment: [String: String] = [:]
         let runner = StubCommandRunner { executable, arguments, _, environment in
             if executable.lastPathComponent == "brew" {
-                if arguments == ["uninstall", "--cask", "--zap", "cool-app"] {
+                if arguments == ["uninstall", "--cask", "cool-app"] {
                     uninstallEnvironment = environment
                     return CommandOutput(exitCode: 1, stdout: "", stderr: "failed")
                 }
@@ -859,7 +903,7 @@ final class ApplicationUninstallerTests: XCTestCase {
                 return CommandOutput(exitCode: 0, stdout: "", stderr: "")
             }
             brewArguments.append(arguments)
-            if arguments == ["uninstall", "--cask", "--zap", "cool-app"] {
+            if arguments == ["uninstall", "--cask", "cool-app"] {
                 if let appURL {
                     try? FileManager.default.removeItem(at: appURL)
                 }
@@ -1244,7 +1288,7 @@ final class ApplicationUninstallerTests: XCTestCase {
     }
 }
 
-private struct StubCommandRunner: CommandRunning {
+private struct StubCommandRunner: CommandRunning, @unchecked Sendable {
     var handler: (URL, [String], TimeInterval, [String: String]) throws -> CommandOutput = { _, _, _, _ in
         CommandOutput(exitCode: 0, stdout: "", stderr: "")
     }
