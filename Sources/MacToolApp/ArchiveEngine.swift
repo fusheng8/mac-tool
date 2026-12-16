@@ -48,6 +48,7 @@ struct ArchiveEntry: Hashable, Sendable {
     let isDirectory: Bool
     let isSymbolicLink: Bool
     let linkTarget: String?
+    var isHardLink = false
     let modifiedAt: Date?
     let isEncrypted: Bool
 
@@ -266,7 +267,7 @@ final class ArchiveEngine {
         let format = try detectedFormat(for: url)
         return try withPreparedArchive(url, format: format) { preparedURL in
             var arguments = ["l", "-slt", "-ba", "-sccUTF-8"]
-            appendPassword(password, to: &arguments)
+            appendReadPassword(password, to: &arguments)
             arguments.append(preparedURL.path)
             let result = try runSevenZip(arguments)
             try validate(result)
@@ -295,7 +296,7 @@ final class ArchiveEngine {
         let format = try detectedFormat(for: url)
         try withPreparedArchive(url, format: format) { preparedURL in
             var arguments = ["t", "-y", "-sccUTF-8"]
-            appendPassword(password, to: &arguments)
+            appendReadPassword(password, to: &arguments)
             arguments.append(preparedURL.path)
             try validate(runSevenZip(arguments), passwordWasProvided: password?.isEmpty == false)
         }
@@ -314,9 +315,14 @@ final class ArchiveEngine {
         try validateDiskSpace(for: selectedEntries, at: request.destinationURL)
         try fileManager.createDirectory(at: request.destinationURL, withIntermediateDirectories: true)
 
+        let deferred = listed.filter { $0.linkTarget?.split(separator: "/").contains("..") == true }
         try withPreparedArchive(request.archiveURL, format: format) { preparedURL in
             var arguments = ["x", "-y", "-aoa", "-bsp1", "-sccUTF-8", "-o\(request.destinationURL.path)"]
-            appendPassword(request.password, to: &arguments)
+            if !deferred.isEmpty {
+                arguments.append("-spd")
+                arguments += deferred.map { "-x!" + $0.rawPath }
+            }
+            appendReadPassword(request.password, to: &arguments)
             arguments.append(preparedURL.path)
             if let paths = request.paths, !paths.isEmpty, format != .bzip2, format != .xz {
                 arguments.append("--")
@@ -325,6 +331,27 @@ final class ArchiveEngine {
             try validate(runSevenZip(arguments, cancellation: cancellation, progress: progress), passwordWasProvided: request.password?.isEmpty == false)
         }
         try normalizeMaterializedNames(at: request.destinationURL)
+        let root = request.destinationURL.resolvingSymlinksInPath().standardizedFileURL
+        for entry in deferred {
+            if let paths = request.paths, !paths.isEmpty,
+               !paths.contains(where: { entry.rawPath == $0 || entry.rawPath.hasPrefix($0 + "/") }) { continue }
+            guard let target = entry.linkTarget else { continue }
+            let link = root.appendingPathComponent(entry.path)
+            let parent = link.deletingLastPathComponent().standardizedFileURL
+            let file = parent.appendingPathComponent(target).standardizedFileURL
+            // Never traverse another symlink while restoring a parent-relative alias.
+            for url in [parent, file] {
+                guard (url.path == root.path || url.path.hasPrefix(root.path + "/")),
+                      url.resolvingSymlinksInPath().standardizedFileURL.path == url.path else {
+                    throw ArchiveEngineError.unsafeEntry(entry.path)
+                }
+            }
+            guard (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
+                throw ArchiveEngineError.unsafeEntry(entry.path)
+            }
+            try fileManager.createDirectory(at: parent, withIntermediateDirectories: true)
+            try fileManager.createSymbolicLink(atPath: link.path, withDestinationPath: target)
+        }
         try validateMaterializedTree(at: request.destinationURL)
     }
 
@@ -347,7 +374,7 @@ final class ArchiveEngine {
         if request.format.supportsCompressionLevel {
             arguments.append("-mx=\(min(9, max(0, request.compressionLevel)))")
         }
-        appendPassword(request.password, to: &arguments)
+        appendWritePassword(request.password, to: &arguments)
         arguments += metadataExclusions(enabled: request.stripMacMetadata)
         arguments.append(request.destinationURL.path)
         arguments.append("--")
@@ -370,7 +397,7 @@ final class ArchiveEngine {
                 throw ArchiveEngineError.unsupportedMutation("修改 RAR 需要额外安装 rar。")
             }
             var arguments = ["a", "-idq"]
-            if let password, !password.isEmpty { arguments.append("-p\(password)") }
+            appendWritePassword(password, to: &arguments)
             arguments.append(archiveURL.path)
             arguments += urls.map(\.lastPathComponent)
             try validate(runner.run(executableURL: rar, arguments: arguments, currentDirectory: parent), passwordWasProvided: password?.isEmpty == false)
@@ -378,7 +405,7 @@ final class ArchiveEngine {
         }
         try validatePasswordCharacters(password)
         var arguments = ["a", "-y", "-sccUTF-8"]
-        appendPassword(password, to: &arguments)
+        appendWritePassword(password, to: &arguments)
         arguments.append(archiveURL.path)
         arguments.append("--")
         arguments += urls.map(\.lastPathComponent)
@@ -395,7 +422,7 @@ final class ArchiveEngine {
                 throw ArchiveEngineError.unsupportedMutation("修改 RAR 需要额外安装 rar。")
             }
             var arguments = ["d", "-idq"]
-            if let password, !password.isEmpty { arguments.append("-p\(password)") }
+            appendWritePassword(password, to: &arguments)
             arguments.append(archiveURL.path)
             arguments += paths
             try validate(runner.run(executableURL: rar, arguments: arguments), passwordWasProvided: password?.isEmpty == false)
@@ -403,7 +430,7 @@ final class ArchiveEngine {
         }
         try validatePasswordCharacters(password)
         var arguments = ["d", "-y", "-sccUTF-8"]
-        appendPassword(password, to: &arguments)
+        appendWritePassword(password, to: &arguments)
         arguments.append(archiveURL.path)
         arguments.append("--")
         arguments += paths
@@ -451,7 +478,11 @@ final class ArchiveEngine {
         }
     }
 
-    private func appendPassword(_ password: String?, to arguments: inout [String]) {
+    private func appendWritePassword(_ password: String?, to arguments: inout [String]) {
+        if let password, !password.isEmpty { arguments.append("-p\(password)") }
+    }
+
+    private func appendReadPassword(_ password: String?, to arguments: inout [String]) {
         if let password, !password.isEmpty { arguments.append("-p\(password)") }
         else { arguments.append("-p-") }
     }
@@ -483,7 +514,8 @@ final class ArchiveEngine {
             guard let rawPath = fields["Path"], !rawPath.isEmpty else { return nil }
             let path = decodeEscapedArchivePath(rawPath)
             let attributes = fields["Attributes"] ?? ""
-            let linkTarget = fields["Symbolic Link"] ?? fields["Hard Link"]
+            let hardLink = fields["Hard Link"].flatMap { $0.isEmpty ? nil : $0 }
+            let linkTarget = fields["Symbolic Link"].flatMap { $0.isEmpty ? nil : $0 } ?? hardLink
             let modified = fields["Modified"].flatMap { value -> Date? in
                 let base = String(value.prefix(19))
                 return formatter.date(from: base)
@@ -497,6 +529,7 @@ final class ArchiveEngine {
                 isDirectory: fields["Folder"] == "+" || attributes.hasPrefix("D") || path.hasSuffix("/"),
                 isSymbolicLink: linkTarget != nil || attributes.first == "l",
                 linkTarget: linkTarget,
+                isHardLink: hardLink != nil,
                 modifiedAt: modified,
                 isEncrypted: fields["Encrypted"] == "+"
             )
@@ -535,9 +568,20 @@ final class ArchiveEngine {
                 throw ArchiveEngineError.unsafeEntry(entry.path)
             }
             if let target = entry.linkTarget {
-                let targetParts = target.replacingOccurrences(of: "\\", with: "/").split(separator: "/")
-                if target.hasPrefix("/") || targetParts.contains("..") {
+                let normalizedTarget = target.replacingOccurrences(of: "\\", with: "/")
+                let components = normalizedTarget.split(separator: "/")
+                if normalizedTarget.hasPrefix("/") || normalizedTarget.dropFirst().first == ":" {
                     throw ArchiveEngineError.unsafeEntry(entry.path)
+                }
+                if components.contains("..") {
+                    // Restore only simple relative file aliases after extraction has finished.
+                    let ups = components.prefix { $0 == ".." }.count
+                    let tail = components.dropFirst(ups)
+                    let parentDepth = parts.filter { !$0.isEmpty && $0 != "." }.count - 1
+                    guard !entry.isHardLink, target == normalizedTarget, ups <= parentDepth,
+                          !tail.isEmpty, !tail.contains(".."), !tail.contains(".") else {
+                        throw ArchiveEngineError.unsafeEntry(entry.path)
+                    }
                 }
             }
         }
@@ -652,7 +696,7 @@ final class ArchiveEngine {
             throw ArchiveEngineError.unsupportedMutation("创建 RAR 需要额外安装 rar；读取和解压 RAR 无需安装。")
         }
         var arguments = ["a", "-idq", "-m\(min(5, max(0, Int((Double(request.compressionLevel) / 9.0 * 5.0).rounded()))))"]
-        if let password = request.password, !password.isEmpty { arguments.append("-p\(password)") }
+        appendWritePassword(request.password, to: &arguments)
         arguments.append(request.destinationURL.path)
         arguments += request.sourceNames
         let result = try runner.run(executableURL: rar, arguments: arguments, currentDirectory: request.sourceParent, cancellation: cancellation)
