@@ -34,7 +34,9 @@ enum DisplayReconfigurationPolicy {
         flags: CGDisplayChangeSummaryFlags,
         shouldSuppressRecentMutation: Bool
     ) -> Bool {
-        let isTopologyChange = flags.contains(.addFlag) || flags.contains(.removeFlag)
+        let isTopologyChange = !flags.intersection([
+            .addFlag, .removeFlag, .movedFlag, .setMainFlag, .mirrorFlag, .unMirrorFlag, .desktopShapeChangedFlag
+        ]).isEmpty
         let isDisplayStateChange = flags.contains(.setModeFlag)
             || flags.contains(.enabledFlag)
             || flags.contains(.disabledFlag)
@@ -57,9 +59,11 @@ final class AutomationController: @unchecked Sendable {
     private let store: ProfileStore
     private let disconnect: SoftDisconnectController
     private let logger: AppLogger
+    private let layoutStabilityInterval: TimeInterval
     private var queue: DispatchQueue { disconnect.operationQueue }
     private var pendingDisplayChangeWorkItem: DispatchWorkItem?
     private var pendingSettledSafetyWorkItem: DispatchWorkItem?
+    private var isSleeping = false
     private var isMonitoringDisplayChanges = false
 
     private let callbackLock = NSLock()
@@ -72,11 +76,13 @@ final class AutomationController: @unchecked Sendable {
     init(
         store: ProfileStore,
         disconnect: SoftDisconnectController,
-        logger: AppLogger = .shared
+        logger: AppLogger = .shared,
+        layoutStabilityInterval: TimeInterval = 4
     ) {
         self.store = store
         self.disconnect = disconnect
         self.logger = logger
+        self.layoutStabilityInterval = layoutStabilityInterval
     }
 
     func start() {
@@ -95,7 +101,9 @@ final class AutomationController: @unchecked Sendable {
             if performInitialCheck {
                 // A topology callback may already have happened before safety
                 // ownership was persisted and monitoring became active.
-                applySafetyRecovery(reason: "monitor-start")
+                queue.async { [weak self] in
+                    self?.applySafetyRecovery(reason: "monitor-start")
+                }
             }
         } else if !shouldMonitor && isMonitoringDisplayChanges {
             stopMonitoringDisplayChanges()
@@ -107,84 +115,115 @@ final class AutomationController: @unchecked Sendable {
     }
 
     private func startMonitoringDisplayChanges() {
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(handleWake),
-            name: NSWorkspace.didWakeNotification,
-            object: NSWorkspace.shared
-        )
+        let center = NSWorkspace.shared.notificationCenter
+        center.addObserver(self, selector: #selector(handleWake), name: NSWorkspace.didWakeNotification, object: nil)
+        center.addObserver(self, selector: #selector(handleSleep), name: NSWorkspace.willSleepNotification, object: nil)
         CGDisplayRegisterReconfigurationCallback(displayReconfigurationCallback, UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque()))
         isMonitoringDisplayChanges = true
     }
 
+    private func cancelPendingChecks() {
+        pendingDisplayChangeWorkItem?.cancel()
+        pendingDisplayChangeWorkItem = nil
+        pendingSettledSafetyWorkItem?.cancel()
+        pendingSettledSafetyWorkItem = nil
+    }
+
     private func stopMonitoringDisplayChanges() {
         queue.async { [weak self] in
-            self?.pendingDisplayChangeWorkItem?.cancel()
-            self?.pendingDisplayChangeWorkItem = nil
-            self?.pendingSettledSafetyWorkItem?.cancel()
-            self?.pendingSettledSafetyWorkItem = nil
+            self?.cancelPendingChecks()
+            self?.isSleeping = false
         }
         guard isMonitoringDisplayChanges else {
             return
         }
         CGDisplayRemoveReconfigurationCallback(displayReconfigurationCallback, UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque()))
-        NotificationCenter.default.removeObserver(self)
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
         isMonitoringDisplayChanges = false
     }
 
     func applyAll(reason: String) {
-        guard hasBackgroundDisplayWork() else {
-            return
-        }
-        let localized = localizedReason(reason)
         queue.async { [weak self] in
-            guard let self else { return }
-            guard self.hasBackgroundDisplayWork() else { return }
-            if self.shouldApplyConfiguredDisplayIntent() {
-                self.disconnect.applyDesiredDisplayStates(store: self.store, reason: localized)
-            } else if self.hasSafetyRecoveryWork() {
-                // Restoring a display closed by this app is a safety guarantee of
-                // the user's explicit action, not background display automation.
-                self.disconnect.enforceDisplaySafety(store: self.store, reason: localized)
-            }
-            self.logger.info("显示器状态检查完成，触发来源：\(localized)")
-            self.onChange?()
+            self?.reconcile(reason: reason)
         }
     }
 
-    private func applySafetyRecovery(reason: String) {
-        guard hasSafetyRecoveryWork() else {
-            return
-        }
+    // All observations and timers share the mutation queue. Waiting for a
+    // stable desktop must never block hot-unplug recovery or a manual action.
+    private func reconcile(reason: String, previousLayout: ActiveDisplayLayout? = nil, allowRecheck: Bool = true) {
+        pendingDisplayChangeWorkItem?.cancel()
+        pendingDisplayChangeWorkItem = nil
+        guard !isSleeping, hasBackgroundDisplayWork() else { return }
         let localized = localizedReason(reason)
+        if shouldApplyConfiguredDisplayIntent() {
+            switch disconnect.applyDesiredDisplayStates(store: store, reason: localized, previousLayout: previousLayout) {
+            case .waitForStability(let layout):
+                logger.info("等待显示器布局稳定后再按设置关闭，触发来源：\(localized)。")
+                scheduleCheck(after: layoutStabilityInterval, reason: reason, previousLayout: layout)
+                return
+            case .recheck where allowRecheck:
+                scheduleCheck(after: layoutStabilityInterval, reason: reason, allowRecheck: false)
+            case .recheck, .complete:
+                break
+            }
+        } else if hasSafetyRecoveryWork() {
+            disconnect.enforceDisplaySafety(store: store, reason: localized)
+        }
+        logger.info("显示器状态检查完成，触发来源：\(localized)")
+        onChange?()
+    }
+
+    private func scheduleCheck(
+        after delay: TimeInterval, reason: String, previousLayout: ActiveDisplayLayout? = nil, allowRecheck: Bool = true
+    ) {
+        pendingDisplayChangeWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            self?.reconcile(reason: reason, previousLayout: previousLayout, allowRecheck: allowRecheck)
+        }
+        pendingDisplayChangeWorkItem = item
+        queue.asyncAfter(deadline: .now() + delay, execute: item)
+    }
+
+    private func applySafetyRecovery(reason: String) {
+        guard !isSleeping, hasSafetyRecoveryWork() else { return }
+        let localized = localizedReason(reason)
+        if disconnect.enforceDisplaySafety(store: store, reason: localized) == nil {
+            pendingDisplayChangeWorkItem?.cancel()
+            pendingDisplayChangeWorkItem = nil
+            if hasDesiredClose {
+                scheduleCheck(after: layoutStabilityInterval, reason: reason, allowRecheck: false)
+            }
+        }
+        logger.info("显示器安全检查完成，触发来源：\(localized)")
+        onChange?()
+    }
+
+    @objc private func handleSleep() {
         queue.async { [weak self] in
-            guard let self, self.hasSafetyRecoveryWork() else { return }
-            self.disconnect.enforceDisplaySafety(store: self.store, reason: localized)
-            self.logger.info("显示器安全检查完成，触发来源：\(localized)")
-            self.onChange?()
+            self?.isSleeping = true
+            self?.cancelPendingChecks()
         }
     }
 
     @objc private func handleWake() {
-        applyAll(reason: "wake")
+        queue.async { [weak self] in
+            self?.isSleeping = false
+            self?.reconcile(reason: "wake")
+        }
     }
 
-    fileprivate func handleDisplayReconfiguration(display: CGDirectDisplayID, flags: CGDisplayChangeSummaryFlags) {
-        guard hasBackgroundDisplayWork() else {
-            return
-        }
+    func handleDisplayReconfiguration(display: CGDirectDisplayID, flags: CGDisplayChangeSummaryFlags) {
         let shouldSuppress = disconnect.shouldSuppressDisplayEvent()
-        guard DisplayReconfigurationPolicy.shouldHandle(
+        let shouldHandle = DisplayReconfigurationPolicy.shouldHandle(
             flags: flags,
             shouldSuppressRecentMutation: shouldSuppress
-        ) else {
-            if shouldSuppress {
-                logger.info("忽略本应用显示器操作触发的系统回调。")
-            }
-            return
-        }
+        )
         queue.async { [weak self] in
-            self?.debounceDisplayChange(
+            guard let self, !self.isSleeping else { return }
+            // Even a suppressed callback or the start of a reconfiguration
+            // invalidates a pending observation of the previous desktop.
+            guard shouldHandle || self.pendingDisplayChangeWorkItem != nil else { return }
+            self.debounceDisplayChange(
                 requiresSettledSafetyCheck: DisplayReconfigurationPolicy.requiresSettledSafetyCheck(flags: flags)
             )
         }
@@ -194,12 +233,7 @@ final class AutomationController: @unchecked Sendable {
         guard hasBackgroundDisplayWork() else {
             return
         }
-        pendingDisplayChangeWorkItem?.cancel()
-        let workItem = DispatchWorkItem { [weak self] in
-            self?.applyAll(reason: "display-change")
-        }
-        pendingDisplayChangeWorkItem = workItem
-        queue.asyncAfter(deadline: .now() + 0.6, execute: workItem)
+        scheduleCheck(after: 0.6, reason: "display-change")
 
         if requiresSettledSafetyCheck {
             pendingSettledSafetyWorkItem?.cancel()
