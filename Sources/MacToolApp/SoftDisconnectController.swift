@@ -42,6 +42,12 @@ enum SoftDisconnectError: LocalizedError {
     }
 }
 
+enum DisplayReconciliation: Equatable {
+    case complete
+    case recheck
+    case waitForStability(ActiveDisplayLayout)
+}
+
 final class SoftDisconnectController: @unchecked Sendable {
     // User actions, automatic reconciliation and recovery share a single mutation order.
     let operationQueue = DispatchQueue(label: "mac-tool.display-operations", qos: .userInitiated)
@@ -112,34 +118,32 @@ final class SoftDisconnectController: @unchecked Sendable {
         return disconnectedDisplay
     }
 
-    func enforceDisplaySafety(store: ProfileStore, reason: String) {
-        store.rememberDisplays(detector.onlineDisplays())
-        guard displaySafetyNeedsForcedOpen(profiles: store.profiles) else {
-            return
-        }
-
+    /// A recovery changes the desktop, so callers must discard the old scan.
+    @discardableResult
+    func enforceDisplaySafety(store: ProfileStore, reason: String) -> [DisplaySnapshot]? {
+        let displays = detector.safetyDisplays()
+        store.rememberDisplays(displays)
+        if displays.contains(where: \.isActive) { return displays }
         forceAllDisplaysOpen(store: store, reason: reason)
-        if displaySafetyNeedsForcedOpen(profiles: store.profiles) {
+        if !detector.safetyDisplays().contains(where: \.isActive) {
             AppLogger.shared.error("显示器强制打开后仍未检测到可用亮屏，触发来源：\(reason)。")
         }
+        return nil
     }
 
-    func applyDesiredDisplayStates(store: ProfileStore, reason: String) {
+    func applyDesiredDisplayStates(
+        store: ProfileStore, reason: String, previousLayout: ActiveDisplayLayout? = nil
+    ) -> DisplayReconciliation {
         guard backend.isAvailable else {
             AppLogger.shared.error("显示器软断开不可用：\(backend.unavailableReason ?? "未知原因")")
-            return
+            return .complete
         }
-        store.rememberDisplays(detector.onlineDisplays())
-
-        if displaySafetyNeedsForcedOpen(profiles: store.profiles) {
-            forceAllDisplaysOpen(store: store, reason: reason)
+        // Recovery invalidates all prior layout observations, even if the
+        // external display returns before the enable call finishes.
+        guard let displays = enforceDisplaySafety(store: store, reason: reason) else {
+            return .recheck
         }
-
-        applyConfiguredDisconnects(store: store, reason: reason)
-    }
-
-    func sanitizeUnsafeStartupDisconnects(store: ProfileStore) {
-        applyDesiredDisplayStates(store: store, reason: "应用启动")
+        return applyConfiguredDisconnects(in: displays, store: store, reason: reason, previousLayout: previousLayout)
     }
 
     func restoreDefaultDisplayState(store: ProfileStore, reason: String) {
@@ -209,7 +213,7 @@ final class SoftDisconnectController: @unchecked Sendable {
     }
 
     func canSafelyClose(display: DisplaySnapshot) -> Bool {
-        let displays = detector.onlineDisplays().filter(\.isActive)
+        let displays = detector.safetyDisplays().filter(\.isActive)
         guard displays.contains(where: { sameRuntimeOrStableIdentity($0, display) }) else {
             return false
         }
@@ -224,32 +228,36 @@ final class SoftDisconnectController: @unchecked Sendable {
         )
     }
 
-    private func applyConfiguredDisconnects(store: ProfileStore, reason: String) {
+    private func applyConfiguredDisconnects(
+        in displays: [DisplaySnapshot], store: ProfileStore, reason: String, previousLayout: ActiveDisplayLayout?
+    ) -> DisplayReconciliation {
+        guard displays.filter(\.isActive).count >= 2 else { return .complete }
         for profile in store.profiles where desiredCloseEnabled(profile: profile) {
             guard !isCircuitOpen(profileID: profile.id) else { continue }
-            guard let display = detector.findDisplay(for: profile), display.runtimeDisplayID != 0 else {
-                continue
-            }
-            guard display.isActive else {
-                continue
-            }
-            guard canSafelyClose(display: display) else {
-                AppLogger.shared.info("\(profile.name) 保持打开，触发来源：\(reason)：关闭后没有其他可用显示器。")
-                continue
-            }
+            guard let display = detector.findDisplay(for: profile, in: displays),
+                  display.runtimeDisplayID != 0, display.isActive,
+                  !(display.isBuiltIn && profile.disconnect.externalOnly) else { continue }
+            guard let layout = detector.activeLayout(in: displays) else { return .recheck }
+            guard layout == previousLayout else { return .waitForStability(layout) }
 
             do {
-                try setDisplay(display, enabled: false, verificationProfile: profile)
+                try setDisplay(display, enabled: false, verificationProfile: profile, requiredLayout: layout)
                 try? store.rememberAppDisconnectedDisplay(display.runtimeDisplayID)
                 var disconnectedDisplay = display
                 disconnectedDisplay.isActive = false
                 store.rememberDisplays([disconnectedDisplay])
                 AppLogger.shared.info("\(profile.name) 已按用户设置关闭，触发来源：\(reason)。")
+                // Each close changes the desktop. Never reuse this layout for a second close.
+                return layout.displays.count > 2 ? .recheck : .complete
+            } catch is LayoutChanged {
+                return .recheck
             } catch {
                 openCircuit(profileID: profile.id)
                 AppLogger.shared.error("\(profile.name) 按用户设置关闭失败，触发来源：\(reason)：\(error.localizedDescription)")
+                return .recheck
             }
         }
+        return .complete
     }
 
     private func leavesAtLeastOneActiveDisplayAfterClosing(profile: DisplayProfile) -> Bool {
@@ -268,17 +276,16 @@ final class SoftDisconnectController: @unchecked Sendable {
         }
     }
 
-    private func displaySafetyNeedsForcedOpen(profiles _: [DisplayProfile]) -> Bool {
-        !detector.safetyDisplays().contains(where: \.isActive)
-    }
-
     private func forceAllDisplaysOpen(store: ProfileStore, reason: String) {
         enableKnownDisplays(store: store, reason: reason)
         Thread.sleep(forTimeInterval: 0.45)
     }
 
     private func enableKnownDisplays(store: ProfileStore, reason: String) {
-        let liveDisplays = detector.onlineDisplays()
+        // The dock can finish reconnecting between the empty scan and this
+        // write. Avoid changing the desktop if a physical screen is back.
+        let liveDisplays = detector.safetyDisplays()
+        guard !liveDisplays.contains(where: \.isActive) else { return }
         let ownedDisplayIDs = store.state.appDisconnectedDisplayIDs
         let rememberedOwnedDisplays = store.lastSeenDisplays.filter {
             ownedDisplayIDs.contains($0.runtimeDisplayID)
@@ -330,8 +337,17 @@ final class SoftDisconnectController: @unchecked Sendable {
         noteBackendMutation()
     }
 
-    private func setDisplay(_ display: DisplaySnapshot, enabled: Bool, verificationProfile profile: DisplayProfile) throws {
+    private struct LayoutChanged: Error {}
+
+    private func setDisplay(
+        _ display: DisplaySnapshot, enabled: Bool, verificationProfile profile: DisplayProfile,
+        requiredLayout: ActiveDisplayLayout? = nil
+    ) throws {
         for attempt in 1...DisplaySafetyPolicy.maximumAttempts {
+            if let requiredLayout, attempt > 1,
+               detector.activeLayout(in: detector.safetyDisplays()) != requiredLayout {
+                throw LayoutChanged()
+            }
             do {
                 try backend.setDisplayEnabled(display.runtimeDisplayID, enabled: enabled)
                 noteBackendMutation()

@@ -280,6 +280,11 @@ final class DisplayDisconnectSafetyTests: XCTestCase {
             flags: [.disabledFlag],
             shouldSuppressRecentMutation: true
         ))
+        for flag: CGDisplayChangeSummaryFlags in [
+            .movedFlag, .setMainFlag, .desktopShapeChangedFlag, .mirrorFlag, .unMirrorFlag
+        ] {
+            XCTAssertTrue(DisplayReconfigurationPolicy.shouldHandle(flags: flag, shouldSuppressRecentMutation: true))
+        }
         XCTAssertTrue(DisplayReconfigurationPolicy.requiresSettledSafetyCheck(flags: [.removeFlag]))
         XCTAssertFalse(DisplayReconfigurationPolicy.requiresSettledSafetyCheck(flags: [.addFlag]))
     }
@@ -392,7 +397,8 @@ final class DisplayDisconnectSafetyTests: XCTestCase {
         let environment = MutableDisplayEnvironment(displays: [builtIn, external])
         let detector = DisplayDetector(
             displayProvider: { environment.snapshot() },
-            safetyDisplayProvider: { environment.snapshot() }
+            safetyDisplayProvider: { environment.snapshot() },
+            boundsProvider: Self.frame
         )
         let backend = MutatingDisplayBackend(environment: environment)
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -418,18 +424,132 @@ final class DisplayDisconnectSafetyTests: XCTestCase {
 
         builtIn.isActive = true
         environment.replaceDisplays([builtIn, external])
-        controller.applyDesiredDisplayStates(store: store, reason: "external-returned")
+        guard case .waitForStability(let observed) = controller.applyDesiredDisplayStates(
+            store: store, reason: "external-returned"
+        ) else { return XCTFail("Expected to wait for the external display") }
+        XCTAssertEqual(backend.mutations.map(\.1), [true])
+        XCTAssertEqual(controller.applyDesiredDisplayStates(
+            store: store, reason: "external-returned", previousLayout: observed
+        ), .complete)
 
         XCTAssertTrue(environment.display(id: builtIn.runtimeDisplayID)?.isActive == false)
         XCTAssertTrue(controller.desiredCloseEnabled(profile: store.profiles[0]))
         XCTAssertEqual(backend.mutations.map(\.1), [true, false])
     }
 
+    func testRecoveryNeverReclosesBuiltInWhenExternalReturnsDuringEnable() throws {
+        let builtIn = display(id: 1, name: "内置显示屏", builtIn: true, active: false)
+        let external = display(id: 3, name: "外接显示器", builtIn: false)
+        let store = try makeDisplayStore(closing: builtIn)
+        let environment = MutableDisplayEnvironment(displays: [builtIn])
+        let detector = DisplayDetector(displayProvider: {
+            let current = environment.snapshot()
+            return current[0].isActive ? current + [external] : current
+        }, boundsProvider: Self.frame)
+        let backend = MutatingDisplayBackend(environment: environment)
+        let controller = SoftDisconnectController(detector: detector, backend: backend, store: store)
+        let oldLayout = try XCTUnwrap(detector.activeLayout(in: [
+            display(id: 1, name: "内置显示屏", builtIn: true), external
+        ]))
+
+        XCTAssertEqual(controller.applyDesiredDisplayStates(
+            store: store, reason: "wake", previousLayout: oldLayout
+        ), .recheck)
+        XCTAssertEqual(backend.mutations.map(\.1), [true])
+        XCTAssertEqual(controller.applyDesiredDisplayStates(store: store, reason: "recheck"), .waitForStability(oldLayout))
+        XCTAssertEqual(backend.mutations.map(\.1), [true])
+    }
+
+    func testTransientEmptyScanDoesNotEnableBuiltInIfPhysicalExternalAlreadyReturned() throws {
+        let builtIn = display(id: 1, name: "内置显示屏", builtIn: true, active: false)
+        let external = display(id: 3, name: "外接显示器", builtIn: false)
+        let store = try makeDisplayStore(closing: builtIn)
+        var scans = 0
+        let detector = DisplayDetector(displayProvider: {
+            scans += 1
+            return scans == 1 ? [builtIn] : [builtIn, external]
+        }, boundsProvider: Self.frame)
+        let backend = RecordingDisplayBackend()
+        let controller = SoftDisconnectController(detector: detector, backend: backend, store: store)
+
+        XCTAssertEqual(controller.applyDesiredDisplayStates(store: store, reason: "wake"), .recheck)
+        XCTAssertTrue(backend.mutations.isEmpty)
+    }
+
+    func testChangedOriginOrInvalidGeometryCannotConfirmPendingClose() throws {
+        let builtIn = display(id: 1, name: "内置显示屏", builtIn: true)
+        let external = display(id: 3, name: "外接显示器", builtIn: false)
+        let store = try makeDisplayStore(closing: builtIn)
+        let environment = MutableDisplayEnvironment(displays: [builtIn, external])
+        var externalFrame = Self.frame(3)
+        let detector = DisplayDetector(displayProvider: { environment.snapshot() }, boundsProvider: {
+            $0 == 3 ? externalFrame : Self.frame($0)
+        })
+        let backend = MutatingDisplayBackend(environment: environment)
+        let controller = SoftDisconnectController(detector: detector, backend: backend, store: store)
+        let oldLayout = try XCTUnwrap(detector.activeLayout(in: environment.snapshot()))
+
+        externalFrame = .zero
+        XCTAssertEqual(controller.applyDesiredDisplayStates(
+            store: store, reason: "invalid", previousLayout: oldLayout
+        ), .recheck)
+        externalFrame = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+        guard case .waitForStability(let updated) = controller.applyDesiredDisplayStates(
+            store: store, reason: "moved", previousLayout: oldLayout
+        ) else { return XCTFail("Origin change must restart observation") }
+        XCTAssertNotEqual(updated, oldLayout)
+        XCTAssertTrue(backend.mutations.isEmpty)
+        environment.replaceDisplays([external, builtIn])
+        XCTAssertEqual(controller.applyDesiredDisplayStates(
+            store: store, reason: "stable", previousLayout: updated
+        ), .complete)
+        XCTAssertEqual(backend.mutations.map(\.1), [false])
+    }
+
+    func testRemovedExternalAliasCannotAuthorizeClosingTheLastPhysicalScreen() throws {
+        let builtIn = display(id: 1, name: "内置显示屏", builtIn: true)
+        let external = display(id: 3, name: "外接显示器", builtIn: false)
+        let store = try makeDisplayStore(closing: builtIn)
+        let detector = DisplayDetector(displayProvider: { [builtIn, external] },
+                                       safetyDisplayProvider: { [builtIn] }, boundsProvider: Self.frame)
+        let backend = RecordingDisplayBackend()
+        let controller = SoftDisconnectController(detector: detector, backend: backend, store: store)
+        let oldLayout = try XCTUnwrap(detector.activeLayout(in: [builtIn, external]))
+
+        XCTAssertFalse(controller.canSafelyClose(display: builtIn))
+        XCTAssertEqual(controller.applyDesiredDisplayStates(
+            store: store, reason: "removed", previousLayout: oldLayout
+        ), .complete)
+        XCTAssertTrue(backend.mutations.isEmpty)
+    }
+
+    func testLayoutCallbackInvalidatesTimerAndStopCancelsReplacement() throws {
+        let builtIn = display(id: 1, name: "内置显示屏", builtIn: true)
+        let external = display(id: 3, name: "外接显示器", builtIn: false)
+        let store = try makeDisplayStore(closing: builtIn)
+        let environment = MutableDisplayEnvironment(displays: [builtIn, external])
+        let detector = DisplayDetector(displayProvider: { environment.snapshot() }, boundsProvider: Self.frame)
+        let backend = MutatingDisplayBackend(environment: environment)
+        let controller = SoftDisconnectController(detector: detector, backend: backend, store: store)
+        let automation = AutomationController(store: store, disconnect: controller, layoutStabilityInterval: 0.1)
+        automation.applyAll(reason: "wake")
+        automation.handleDisplayReconfiguration(display: 3, flags: [.movedFlag])
+        let afterFirstDeadline = expectation(description: "old timer invalidated")
+        controller.operationQueue.asyncAfter(deadline: .now() + 0.25) { afterFirstDeadline.fulfill() }
+        wait(for: [afterFirstDeadline], timeout: 2)
+        XCTAssertTrue(backend.mutations.isEmpty)
+        automation.stop()
+        let afterReplacement = expectation(description: "replacement cancelled")
+        controller.operationQueue.asyncAfter(deadline: .now() + 0.8) { afterReplacement.fulfill() }
+        wait(for: [afterReplacement], timeout: 2)
+        XCTAssertTrue(backend.mutations.isEmpty)
+    }
+
     func testDesiredCloseIsReappliedOnLaunchWithoutDisplayAutomationConsent() throws {
         let builtIn = display(id: 1, name: "内置显示屏", builtIn: true, active: true)
         let external = display(id: 3, name: "外接显示器", builtIn: false, active: true)
         let environment = MutableDisplayEnvironment(displays: [builtIn, external])
-        let detector = DisplayDetector(displayProvider: { environment.snapshot() })
+        let detector = DisplayDetector(displayProvider: { environment.snapshot() }, boundsProvider: Self.frame)
         let backend = MutatingDisplayBackend(environment: environment)
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -453,10 +573,12 @@ final class DisplayDisconnectSafetyTests: XCTestCase {
         XCTAssertFalse(reloadedStore.displayAutomationAllowed)
         let controller = SoftDisconnectController(detector: detector, backend: backend, store: reloadedStore)
 
-        let automation = AutomationController(store: reloadedStore, disconnect: controller)
+        let automation = AutomationController(store: reloadedStore, disconnect: controller, layoutStabilityInterval: 0.1)
         let applied = expectation(description: "background display reconciliation")
         automation.onChange = { applied.fulfill() }
         automation.applyAll(reason: "app-start")
+        controller.operationQueue.sync {}
+        XCTAssertTrue(backend.mutations.isEmpty)
         wait(for: [applied], timeout: 3)
 
         XCTAssertTrue(environment.display(id: builtIn.runtimeDisplayID)?.isActive == false)
@@ -649,6 +771,21 @@ final class DisplayDisconnectSafetyTests: XCTestCase {
         controller.operationQueue.asyncAfter(deadline: .now() + 0.3) { settled.fulfill() }
         wait(for: [settled], timeout: 1)
         XCTAssertEqual(statuses.status(for: missing.id).status, .disconnected)
+    }
+
+    private func makeDisplayStore(closing screen: DisplaySnapshot) throws -> ProfileStore {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let store = ProfileStore(configURL: root.appendingPathComponent("config.json"),
+                                 stateURL: root.appendingPathComponent("state.json"), finderSyncConfigURL: nil)
+        store.profiles = [profile(for: screen)]
+        if !screen.isActive { try store.rememberAppDisconnectedDisplay(screen.runtimeDisplayID) }
+        return store
+    }
+
+    private static func frame(_ id: CGDirectDisplayID) -> CGRect {
+        id == 1 ? CGRect(x: 0, y: 0, width: 1728, height: 1117) : CGRect(x: 1728, y: 0, width: 1920, height: 1080)
     }
 
     private func display(id: UInt32, name: String, builtIn: Bool, active: Bool = true) -> DisplaySnapshot {

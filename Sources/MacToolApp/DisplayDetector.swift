@@ -2,16 +2,24 @@ import DDCBackend
 import CoreGraphics
 import Foundation
 
+struct ActiveDisplayLayout: Equatable {
+    let displays: [DisplaySnapshot]
+    let bounds: [CGDirectDisplayID: CGRect]
+}
+
 final class DisplayDetector {
     private let displayProvider: (() -> [DisplaySnapshot])?
     private let safetyDisplayProvider: (() -> [DisplaySnapshot])?
+    private let boundsProvider: (CGDirectDisplayID) -> CGRect
 
     init(
         displayProvider: (() -> [DisplaySnapshot])? = nil,
-        safetyDisplayProvider: (() -> [DisplaySnapshot])? = nil
+        safetyDisplayProvider: (() -> [DisplaySnapshot])? = nil,
+        boundsProvider: @escaping (CGDirectDisplayID) -> CGRect = CGDisplayBounds
     ) {
         self.displayProvider = displayProvider
         self.safetyDisplayProvider = safetyDisplayProvider
+        self.boundsProvider = boundsProvider
     }
 
     func onlineDisplays() -> [DisplaySnapshot] {
@@ -33,6 +41,25 @@ final class DisplayDetector {
             return displayProvider()
         }
         return systemDisplays(includeUnmatchedActiveAliases: false)
+    }
+
+    /// Keep physical identities for matching, but read geometry from the
+    /// drawable IDs. They can differ during docking and mirror transitions.
+    func activeLayout(in displays: [DisplaySnapshot]) -> ActiveDisplayLayout? {
+        let active = displays.filter { $0.isActive && $0.runtimeDisplayID != 0 && !$0.isVirtualPlaceholder }
+            .sorted { $0.runtimeDisplayID < $1.runtimeDisplayID }
+        guard active.count >= 2 else { return nil }
+        let drawable = displayProvider == nil && safetyDisplayProvider == nil ? activeDisplaySnapshots() : active
+        var bounds: [CGDirectDisplayID: CGRect] = [:]
+        for screen in drawable where screen.isActive {
+            guard let index = Self.matchingOnlineDisplayIndex(for: screen, in: displays) else { continue }
+            let id = displays[index].runtimeDisplayID
+            let frame = boundsProvider(screen.runtimeDisplayID)
+            guard !frame.isEmpty, !frame.isInfinite, bounds[id] == nil else { return nil }
+            bounds[id] = frame
+        }
+        guard active.allSatisfy({ bounds[$0.runtimeDisplayID] != nil }) else { return nil }
+        return ActiveDisplayLayout(displays: active, bounds: bounds)
     }
 
     private func systemDisplays(includeUnmatchedActiveAliases: Bool) -> [DisplaySnapshot] {
@@ -59,7 +86,11 @@ final class DisplayDetector {
     }
 
     func findDisplay(for profile: DisplayProfile) -> DisplaySnapshot? {
-        let candidates = onlineDisplays()
+        findDisplay(for: profile, in: onlineDisplays())
+    }
+
+    func findDisplay(for profile: DisplayProfile, in displays: [DisplaySnapshot]) -> DisplaySnapshot? {
+        let candidates = displays
             .map { display in (display, matchScore(display: display, profile: profile)) }
             .filter { $0.1.matches }
         guard let bestScore = candidates.map({ $0.1.score }).max() else { return nil }
